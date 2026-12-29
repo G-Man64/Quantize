@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 /// Discord file-size limits in MB: free, legacy free, Nitro Basic, Nitro.
 pub const LIMITS: [(u32, &str); 4] = [(10, "10 MB"), (20, "20 MB"), (50, "50 MB"), (500, "500 MB")];
 
+/// The sound of a clip that has to get smaller. The picture needs the rest of the limit.
+const AUDIO: u32 = 160_000;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Plan {
     w: u32,
@@ -30,8 +33,8 @@ pub fn fits(len: f64, mb: u32) -> bool {
 
 fn plan(w: u32, h: u32, fps: f64, len: f64, bytes: f64, most: f64) -> Plan {
     let all = bits(len, bytes);
-    let audio = if all < 1_000_000.0 { 96_000 } else { 0 };
-    let video = all - if audio > 0 { audio } else { crate::audio::AAC_BITRATE } as f64;
+    let audio = if all < 1_000_000.0 { 96_000 } else { AUDIO };
+    let video = all - audio as f64;
     let video = video.clamp(100_000.0, 60_000_000.0);
     let fps = fps.round().max(1.0) as u32;
     let long = w.max(h).max(4096);

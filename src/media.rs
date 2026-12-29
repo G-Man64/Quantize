@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 #[repr(C)]
@@ -98,7 +98,8 @@ extern "C" {
     ) -> c_int;
 
     fn oc_audio_out_open() -> *mut OcAudioOutOpaque;
-    fn oc_audio_out_set_track(o: *mut OcAudioOutOpaque, idx: c_int, pcm: *mut f32, frames: usize, has_parts: c_int);
+    fn oc_audio_out_set_track(o: *mut OcAudioOutOpaque, idx: c_int, pcm: *const f32, frames: usize);
+    fn oc_audio_out_start(o: *mut OcAudioOutOpaque, has_parts: c_int, pos_s: f64);
     fn oc_audio_out_set_part_gain(o: *mut OcAudioOutOpaque, idx: c_int, gain: f32);
     fn oc_audio_out_control(o: *mut OcAudioOutOpaque, playing: c_int, seek_s: f64, vol: f32, gain: f32, g0: f32, g1: f32, g2: f32, loop_a: f64, loop_b: f64);
     fn oc_audio_out_pos(o: *mut OcAudioOutOpaque) -> f64;
@@ -437,6 +438,16 @@ pub fn decode_audio_range(path: &Path, audio_idx: i32, start_s: f64, end_s: f64)
     }
 }
 
+/// The parts of a clip as independent tracks (see `stems`). `idx` are the numbers of their audio streams.
+pub fn decode_stems(path: &Path, idx: &[Option<i32>; crate::audio::MAX_PARTS], start_s: f64, end_s: f64, stop: &AtomicBool) -> ([crate::stems::Pcm; crate::audio::MAX_PARTS], crate::stems::Stems) {
+    let list = crate::stems::in_parallel(idx.len(), |k| {
+        idx[k].filter(|_| !stop.load(Ordering::Relaxed)).and_then(|i| decode_audio_range(path, i, start_s, end_s))
+    });
+    let mut parts: [crate::stems::Pcm; crate::audio::MAX_PARTS] = list.try_into().unwrap_or_default();
+    let stems = crate::stems::split(&mut parts, stop);
+    (parts, stems)
+}
+
 extern "C" fn prog_trampoline(frac: f32, userdata: *mut c_void) {
     if userdata.is_null() { return; }
     unsafe {
@@ -733,14 +744,43 @@ pub struct Player {
     pub part_names: [String; crate::audio::MAX_PARTS],
     pub part_codecs: [String; crate::audio::MAX_PARTS],
     pub track_count: usize,
+    /// A clip with the track layout of Quantize, whose full mix is known.
+    own_parts: bool,
     pub loop_a: f64,
     pub loop_b: f64,
     pub frame: Option<Img>,
     last_tick: Instant,
     audio: *mut OcAudioOutOpaque,
-    audio_ready: Arc<AtomicBool>,
+    /// The thread that decodes the audio puts its result here, and only touches `audio` while `Some`.
+    loading: Arc<Loading>,
+    /// `audio` plays, so it is the clock. First the full mix of the file, soon after that the parts.
+    audio_on: bool,
+    parts_on: bool,
+    pub stems: crate::stems::Stems,
     video: *mut OcVPlayOpaque,
     cached_rgba_serial: u64,
+}
+
+#[derive(Default)]
+struct Loading {
+    /// The clip was closed: stop the work, `audio` is gone.
+    closed: Mutex<bool>,
+    stop: AtomicBool,
+    /// The full mix is loaded. It is quick, the parts of a long clip take some seconds.
+    mix: AtomicBool,
+    done: Mutex<Option<crate::stems::Stems>>,
+}
+
+impl Loading {
+    /// Give the decoded tracks to the player, if the clip is still open.
+    fn give(&self, audio: usize, tracks: Vec<(c_int, Vec<f32>)>, then: impl FnOnce()) {
+        let closed = self.closed.lock().unwrap(); // `Drop` closes `audio` only under this lock
+        if *closed || tracks.is_empty() { return; }
+        for (k, pcm) in tracks {
+            unsafe { oc_audio_out_set_track(audio as *mut OcAudioOutOpaque, k, pcm.as_ptr(), pcm.len() / 2) };
+        }
+        then();
+    }
 }
 
 impl Player {
@@ -756,7 +796,7 @@ impl Player {
         };
 
         let audio = unsafe { oc_audio_out_open() };
-        let audio_ready = Arc::new(AtomicBool::new(false));
+        let loading = Arc::new(Loading::default());
         let mut parts_present = [false; crate::audio::MAX_PARTS];
         let mut part_names: [String; crate::audio::MAX_PARTS] = [
             "Track 1".into(),
@@ -774,9 +814,9 @@ impl Player {
         let mut quantize_parts = 0usize;
         if let Ok(mut f) = std::fs::File::open(path) {
             if let Ok((_, tracks)) = crate::cut::index(&mut f) {
-                let mut aidx = 0i32;
                 for t in &tracks {
                     if !t.video {
+                        let aidx = t.audio_idx;
                         match t.part {
                             Some(p) if p < crate::audio::MAX_PARTS => {
                                 track_indices[p + 1] = Some(aidx);
@@ -792,7 +832,6 @@ impl Player {
                             None => track_indices[0] = Some(aidx),
                             _ => {}
                         }
-                        aidx += 1;
                     }
                 }
             }
@@ -817,32 +856,27 @@ impl Player {
         if !audio.is_null() {
             let p_clone = path.to_path_buf();
             let audio_addr = audio as usize;
-            let ready = audio_ready.clone();
+            if let Some(i) = track_indices[0].filter(|_| has_parts) {
+                let (load, path) = (loading.clone(), p_clone.clone());
+                std::thread::spawn(move || {
+                    let pcm = decode_audio_range(&path, i, 0.0, 0.0).filter(|p| !p.is_empty() && load.done.lock().unwrap().is_none());
+                    load.give(audio_addr, pcm.map(|p| (0, p)).into_iter().collect(), || load.mix.store(true, Ordering::Release));
+                });
+            }
+            let load = loading.clone();
             std::thread::spawn(move || {
-                let o = audio_addr as *mut OcAudioOutOpaque;
-                let mut loaded_any = false;
-                if let Ok(c) = CString::new(p_clone.as_os_str().as_bytes()) {
-                    if has_parts {
-                        for k in 0..crate::audio::MAX_PARTS {
-                            if let Some(aidx) = track_indices[k + 1] {
-                                let (mut ptr, mut frames) = (std::ptr::null_mut(), 0usize);
-                                if unsafe { oc_media_decode_audio(c.as_ptr(), aidx, 0.0, 0.0, &mut ptr, &mut frames) } == 0 {
-                                    unsafe { oc_audio_out_set_track(o, (k + 1) as c_int, ptr, frames, 1) };
-                                    if frames > 0 { loaded_any = true; }
-                                }
-                            }
-                        }
-                    } else if let Some(aidx) = track_indices[0] {
-                        let (mut ptr, mut frames) = (std::ptr::null_mut(), 0usize);
-                        if unsafe { oc_media_decode_audio(c.as_ptr(), aidx, 0.0, 0.0, &mut ptr, &mut frames) } == 0 {
-                            unsafe { oc_audio_out_set_track(o, 0, ptr, frames, 0) };
-                            if frames > 0 { loaded_any = true; }
-                        }
-                    }
+                let mut got: Vec<(c_int, Vec<f32>)> = vec![];
+                let mut stems = crate::stems::Stems::default();
+                if has_parts {
+                    let idx = std::array::from_fn(|k| track_indices[k + 1]);
+                    let (parts, found) = decode_stems(&p_clone, &idx, 0.0, 0.0, &load.stop);
+                    stems = found;
+                    got.extend(parts.into_iter().enumerate().filter_map(|(k, p)| Some((k as c_int + 1, p?))));
+                } else if let Some(pcm) = track_indices[0].and_then(|i| decode_audio_range(&p_clone, i, 0.0, 0.0)) {
+                    got.push((0, pcm));
                 }
-                if loaded_any {
-                    ready.store(true, Ordering::Release);
-                }
+                got.retain(|t| !t.1.is_empty());
+                load.give(audio_addr, got, || *load.done.lock().unwrap() = Some(stems));
             });
         }
 
@@ -864,12 +898,16 @@ impl Player {
             part_names,
             part_codecs,
             track_count,
+            own_parts: quantize_parts >= 2,
             loop_a: 0.0,
             loop_b: dur,
             frame: None,
             last_tick: Instant::now(),
             audio,
-            audio_ready,
+            loading,
+            audio_on: false,
+            parts_on: false,
+            stems: Default::default(),
             video,
             cached_rgba_serial: 0,
         };
@@ -888,7 +926,53 @@ impl Player {
         } else {
             self.part_gains[i] = if self.saved_part_gains[i] > 0.01 { self.saved_part_gains[i] } else { 1.0 };
         }
+        self.link_parts(i);
         self.sync_audio(None);
+    }
+
+    pub fn set_part_gain(&mut self, i: usize, gain: f32) {
+        self.part_gains[i] = gain.clamp(0.0, 2.0);
+        if gain > 0.01 {
+            self.saved_part_gains[i] = self.part_gains[i];
+        }
+        self.link_parts(i);
+        self.sync_audio(None);
+    }
+
+    /// Tracks with the same sound have one volume: that of track `i`.
+    fn link_parts(&mut self, i: usize) {
+        for k in 0..crate::audio::MAX_PARTS {
+            if self.stems.same[k] == self.stems.same[i] {
+                (self.part_gains[k], self.saved_part_gains[k]) = (self.part_gains[i], self.saved_part_gains[i]);
+            }
+        }
+    }
+
+    /// Start the sound that is decoded by now, where the picture is.
+    fn take_loaded(&mut self) {
+        let pos = if self.audio_on { -1.0 } else { self.pos };
+        let Some(stems) = self.loading.done.lock().unwrap().take() else {
+            if !self.audio_on && self.loading.mix.load(Ordering::Acquire) {
+                unsafe { oc_audio_out_start(self.audio, 0, pos) };
+                self.audio_on = true;
+            }
+            return;
+        };
+        self.stems = stems;
+        // A slider may already have moved
+        for i in 0..crate::audio::MAX_PARTS {
+            if (self.part_gains[i] - 1.0).abs() > 0.005 { self.link_parts(i); }
+        }
+        if !self.own_parts {
+            for i in 0..crate::audio::MAX_PARTS { self.parts_present[i] &= !stems.only_mix[i]; }
+            self.track_count = self.parts_present.iter().filter(|&&b| b).count();
+        }
+        self.sync_audio(None);
+        unsafe {
+            oc_audio_out_start(self.audio, (self.track_count > 0) as c_int, pos);
+            if self.track_count > 0 { oc_audio_out_set_track(self.audio, 0, std::ptr::null(), 0) };
+        }
+        (self.audio_on, self.parts_on) = (true, true);
     }
 
     pub fn sync_audio(&self, seek: Option<f64>) {
@@ -956,9 +1040,12 @@ impl Player {
         let dt = self.last_tick.elapsed().as_secs_f64();
         self.last_tick = Instant::now();
         let mut changed = false;
+        if !self.parts_on {
+            self.take_loaded();
+        }
 
         if self.playing {
-            if !self.audio.is_null() && self.audio_ready.load(Ordering::Acquire) {
+            if self.audio_on {
                 let apos = unsafe { oc_audio_out_pos(self.audio) };
                 if apos.is_finite() && apos >= 0.0 && apos <= self.duration + 0.1 {
                     if (apos - self.pos).abs() > 0.001 {
@@ -1067,6 +1154,8 @@ impl Drop for Player {
             self.video = std::ptr::null_mut();
         }
         if !self.audio.is_null() {
+            self.loading.stop.store(true, Ordering::Relaxed);
+            *self.loading.closed.lock().unwrap() = true;
             unsafe { oc_audio_out_close(self.audio) };
             self.audio = std::ptr::null_mut();
         }

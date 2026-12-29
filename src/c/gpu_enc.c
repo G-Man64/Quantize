@@ -260,11 +260,8 @@ static void apply_rate_control(AVCodecContext *ctx, int codec_id, int speed, con
         if (rc_mode == 0 || rc_mode == 1) {
             int crf = (100 - q_clamped) * 40 / 100 + 20;
             av_opt_set_int(ctx->priv_data, "crf", crf, 0);
-        } else if (rc_mode == 2) {
-            ctx->bit_rate = a1;
-            ctx->rc_max_rate = a2;
-            ctx->rc_buffer_size = a2;
         } else {
+            /* SVT-AV1 takes a peak only with CRF. With a mean rate it would not open, and the clip would be H.264 */
             ctx->bit_rate = a1;
         }
     }

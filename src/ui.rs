@@ -1641,8 +1641,7 @@ impl UiState {
             }
             Action::PartGain(i, g) => {
                 if let Some(ref mut pl) = self.player {
-                    pl.part_gains[i] = g.clamp(0.0, 2.0);
-                    pl.sync_audio(None);
+                    pl.set_part_gain(i, g);
                 }
             }
             Action::PartMute(i) => {
@@ -2652,6 +2651,7 @@ impl UiState {
     ) {
         let row_indices: Vec<usize> = (0..crate::audio::MAX_PARTS).filter(|&i| parts_present[i]).collect();
         let n_rows = row_indices.len();
+        let same = self.player.as_ref().map(|p| p.stems).unwrap_or_default().same;
 
         let pw = 416.0;
         let ph = 82.0 + n_rows.max(1) as f32 * 42.0;
@@ -2679,6 +2679,7 @@ impl UiState {
             for (row_i, &i) in row_indices.iter().enumerate() {
                 let ry = pop.y + 42.0 + row_i as f32 * 42.0;
                 let g = part_gains[i];
+                let shared = row_indices.iter().any(|&k| k != i && same[k] == same[i]);
                 let enabled = g > 0.01;
                 let name = part_names[i].as_str();
                 let codec = part_codecs[i].as_str();
@@ -2702,7 +2703,7 @@ impl UiState {
                 );
                 c.text(&label, r(pop.x + 48.0, ry + 2.0, 124.0, 28.0), 12.0, enabled, Al::L, if enabled { TEXT } else { DIM });
                 let sbar = r(pop.x + 176.0, ry + 9.0, 170.0, 14.0);
-                self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some("Track volume (0–200%)"));
+                self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some(if shared { "Same sound as another track: they share one volume" } else { "Track volume (0–200%)" }));
                 let pct = if !enabled { "Off".to_string() } else { format!("{}%", (g * 100.0).round() as u32) };
                 c.text(
                     &pct,
@@ -3035,11 +3036,7 @@ impl UiState {
             Action::PartGainSlider(i) => {
                 if let Some(ref mut pl) = self.player {
                     let g = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
-                    pl.part_gains[*i] = g;
-                    if g > 0.01 {
-                        pl.saved_part_gains[*i] = g;
-                    }
-                    pl.sync_audio(None);
+                    pl.set_part_gain(*i, g);
                 }
             }
             Action::QualitySlider => {

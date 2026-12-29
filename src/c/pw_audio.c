@@ -45,7 +45,7 @@ OcAac *oc_aac_open(uint32_t bitrate) {
     ctx->sample_rate = 48000;
     av_channel_layout_default(&ctx->ch_layout, 2);
     ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
-    ctx->bit_rate = bitrate > 0 ? (int64_t)bitrate : 160000;
+    ctx->bit_rate = bitrate > 0 ? (int64_t)bitrate : 320000;
     ctx->profile = AV_PROFILE_AAC_LOW;
     ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER; /* raw AAC frames without ADTS */
 
@@ -272,6 +272,7 @@ static bool parse_json_name(const char *json, char *out, size_t cap) {
 
 #define MAX_TRACKED_NODES 64
 #define MAX_TRACKED_LINKS 256
+#define MAX_GRAPH_NODES 128
 #define MAX_SUB_STREAMS 16
 #define MAX_CUSTOM_TRACKS 6
 
@@ -305,6 +306,17 @@ typedef struct {
     uint32_t in_node;
 } LinkInfo;
 
+/* Every node with a media class. `group` joins the two ends of a loopback, filter-chain or combined
+ * sink; it is only in the full node info, not in the registry, so each node is bound. */
+typedef struct {
+    OcAudioCap *owner;
+    uint32_t id;
+    struct pw_proxy *proxy; /* NULL = free slot */
+    struct spa_hook listener;
+    char mclass[48];
+    char group[96];
+} GraphNode;
+
 struct OcAudioCap {
     struct pw_thread_loop *loop;
     struct pw_context *ctx;
@@ -330,11 +342,13 @@ struct OcAudioCap {
     size_t n_outputs;
     LinkInfo links[MAX_TRACKED_LINKS];
     size_t n_links;
+    GraphNode nodes[MAX_GRAPH_NODES];
     char default_sink_name[256];
 
     bool want_desktop;
     bool want_mic;
     bool want_voice_sep; /* true only when desktop_dev is empty ("Same as system") */
+    bool watch_graph;    /* the registry is needed: voice separation, or >=2 custom tracks */
     char desktop_dev[256];
     char mic_dev[256];
 
@@ -358,7 +372,10 @@ static void on_audio_process(void *userdata) {
         uint32_t size = sb->datas[0].chunk->size;
         int frames = (int)(size / 4); /* 2 channels * 2 bytes (S16 stereo) */
         if (frames > 0 && cap->cb) {
-            int64_t ts = mono_ns_now() - ((int64_t)frames * 1000000000LL / 48000LL);
+            /* The time of the graph cycle, not of this callback: all streams of one cycle share it */
+            struct pw_time t = {0};
+            int64_t now = pw_stream_get_time_n(ls->stream, &t, sizeof(t)) == 0 && t.now > 0 ? t.now : mono_ns_now();
+            int64_t ts = now - ((int64_t)frames * 1000000000LL / 48000LL);
             const int16_t *pcm = (const int16_t *)((const uint8_t *)sb->datas[0].data + off);
             cap->cb(ls->lane, ls->stream_id, ts, pcm, frames, cap->userdata);
         }
@@ -480,6 +497,66 @@ static bool node_links_to(OcAudioCap *cap, uint32_t out_node, uint32_t in_node) 
     return false;
 }
 
+static GraphNode *graph_node(OcAudioCap *cap, uint32_t id) {
+    for (size_t i = 0; i < MAX_GRAPH_NODES; i++) {
+        if (cap->nodes[i].proxy && cap->nodes[i].id == id) return &cap->nodes[i];
+    }
+    return NULL;
+}
+
+/* Does sound that enters `a` come out of `b`, another node of the same module? */
+static bool group_carries(const GraphNode *a, const GraphNode *b) {
+    if (a == b || !a->group[0] || strcmp(a->group, b->group) != 0) return false;
+    if (strncmp(a->group, "echo-cancel", 11) == 0) {
+        /* Two separate paths: sink -> playback and capture -> source */
+        return (strcmp(a->mclass, "Audio/Sink") == 0 && strcmp(b->mclass, "Stream/Output/Audio") == 0) ||
+               (strcmp(a->mclass, "Stream/Input/Audio") == 0 && strcmp(b->mclass, "Audio/Source") == 0);
+    }
+    return true;
+}
+
+/* Does the sound of node `from` flow into node `to`, directly or through loopbacks and filters?
+ * Applications are not crossed: what one plays is not what it records. */
+static bool sound_reaches(OcAudioCap *cap, uint32_t from, uint32_t to) {
+    uint32_t todo[MAX_GRAPH_NODES];
+    size_t n = 0;
+    todo[n++] = from;
+    for (size_t at = 0; at < n; at++) {
+        uint32_t x = todo[at];
+        if (at > 0 && x == to) return true;
+#define VISIT(node) do { \
+            uint32_t v_ = (node); \
+            bool seen_ = false; \
+            for (size_t q = 0; q < n && !seen_; q++) seen_ = todo[q] == v_; \
+            if (!seen_ && n < MAX_GRAPH_NODES) todo[n++] = v_; \
+        } while (0)
+        for (size_t i = 0; i < cap->n_links; i++) {
+            if (cap->links[i].out_node == x) VISIT(cap->links[i].in_node);
+        }
+        GraphNode *gn = graph_node(cap, x);
+        if (!gn || !gn->group[0]) continue;
+        for (size_t i = 0; i < MAX_GRAPH_NODES; i++) {
+            if (cap->nodes[i].proxy && group_carries(gn, &cap->nodes[i])) VISIT(cap->nodes[i].id);
+        }
+#undef VISIT
+    }
+    return false;
+}
+
+/* Is this output a voice app, or a loopback that carries only voice apps? */
+static bool carries_voice(OcAudioCap *cap, const OutNodeInfo *o) {
+    if (o->is_self) return false;
+    if (o->is_voice) return true;
+    bool voice = false;
+    for (size_t i = 0; i < cap->n_outputs; i++) {
+        const OutNodeInfo *v = &cap->outputs[i];
+        if (v == o || v->is_self || !sound_reaches(cap, v->id, o->id)) continue;
+        if (!v->is_voice) return false;
+        voice = true;
+    }
+    return voice;
+}
+
 static void sync_sub_pool(
     OcAudioCap *cap, AudioLaneStream *pool, int lane, const char *label,
     const uint32_t *want_ids, const char **want_targets, size_t n_want
@@ -535,7 +612,7 @@ static void reconcile_separated_streams(OcAudioCap *cap) {
     bool voice_on_default = false;
     for (size_t i = 0; i < cap->n_outputs; i++) {
         OutNodeInfo *o = &cap->outputs[i];
-        if (o->is_self || !o->is_voice) continue;
+        if (!carries_voice(cap, o)) continue;
         if (!have_def_links || node_links_to(cap, o->id, def_sink)) {
             voice_on_default = true;
             if (n_want_voice < MAX_SUB_STREAMS) {
@@ -550,6 +627,8 @@ static void reconcile_separated_streams(OcAudioCap *cap) {
         for (size_t i = 0; i < cap->n_outputs; i++) {
             OutNodeInfo *o = &cap->outputs[i];
             if (o->is_self || !o->is_voice) continue;
+            /* Already inside the Game track, mixed with other apps in a virtual sink: do not add it twice */
+            if (!cap->custom_mode && def_sink != 0 && sound_reaches(cap, o->id, def_sink)) continue;
             if (n_want_voice < MAX_SUB_STREAMS) {
                 want_voice_ids[n_want_voice] = o->id;
                 want_voice_targets[n_want_voice] = o->serial[0] ? o->serial : o->name;
@@ -562,7 +641,7 @@ static void reconcile_separated_streams(OcAudioCap *cap) {
     if (!cap->custom_mode && n_want_voice > 0 && have_def_links) {
         for (size_t i = 0; i < cap->n_outputs; i++) {
             OutNodeInfo *o = &cap->outputs[i];
-            if (o->is_self || o->is_voice) continue;
+            if (o->is_self || carries_voice(cap, o)) continue;
             if (node_links_to(cap, o->id, def_sink)) {
                 if (n_want_game < MAX_SUB_STREAMS) {
                     want_game_ids[n_want_game] = o->id;
@@ -590,6 +669,88 @@ static void reconcile_separated_streams(OcAudioCap *cap) {
     cap->active_game_count = gc;
 }
 
+/* The nodes whose sound custom track `t` records now. */
+static size_t track_sources(OcAudioCap *cap, int t, uint32_t *out) {
+    size_t n = 0;
+    if (t == cap->custom_voice_lane) {
+        for (size_t s = 0; s < MAX_SUB_STREAMS; s++) {
+            if (cap->voice_streams[s].active) out[n++] = cap->voice_streams[s].stream_id;
+        }
+        return n;
+    }
+    AudioLaneStream *ls = &cap->custom_streams[t];
+    uint32_t self = ls->stream ? pw_stream_get_node_id(ls->stream) : SPA_ID_INVALID;
+    if (self == SPA_ID_INVALID) return 0;
+    for (size_t i = 0; i < cap->n_links; i++) {
+        if (cap->links[i].in_node == self) {
+            out[n++] = cap->links[i].out_node;
+            break;
+        }
+    }
+    return n;
+}
+
+/* Does this stream of custom track `t` belong in the Full Mix? No if another track already carries the
+ * same sound: adding it again, a few samples or a loopback later, makes a comb filter ("metallic"). */
+int oc_audio_in_mix(OcAudioCap *cap, int t, uint32_t stream_id) {
+    if (!cap || !cap->custom_mode || t < 0 || t >= cap->custom_n) return 1;
+    int in = 1;
+    pw_thread_loop_lock(cap->loop);
+    uint32_t src[MAX_SUB_STREAMS];
+    uint32_t from = stream_id;
+    if (t != cap->custom_voice_lane) from = track_sources(cap, t, src) ? src[0] : 0;
+    for (int u = 0; from != 0 && in && u < cap->custom_n; u++) {
+        size_t n = track_sources(cap, u, src);
+        for (size_t i = 0; i < n && in; i++) {
+            if (u == t) {
+                /* two voice streams in a row: only the last one */
+                if (src[i] != from && sound_reaches(cap, from, src[i]) && !sound_reaches(cap, src[i], from)) in = 0;
+            } else if (src[i] == from) {
+                if (u < t) in = 0;
+            } else if (sound_reaches(cap, from, src[i])) {
+                if (u < t || !sound_reaches(cap, src[i], from)) in = 0;
+            }
+        }
+    }
+    pw_thread_loop_unlock(cap->loop);
+    return in;
+}
+
+static void on_node_info(void *data, const struct pw_node_info *info) {
+    GraphNode *gn = (GraphNode *)data;
+    const char *g = info->props ? spa_dict_lookup(info->props, PW_KEY_NODE_LINK_GROUP) : NULL;
+    if (g && strcmp(g, gn->group) != 0) {
+        snprintf(gn->group, sizeof(gn->group), "%s", g);
+        reconcile_separated_streams(gn->owner);
+    }
+}
+
+static const struct pw_node_events node_events = {
+    PW_VERSION_NODE_EVENTS,
+    .info = on_node_info,
+};
+
+static void watch_node(OcAudioCap *cap, uint32_t id, const char *type, const char *mclass) {
+    for (size_t i = 0; i < MAX_GRAPH_NODES; i++) {
+        GraphNode *gn = &cap->nodes[i];
+        if (gn->proxy) continue;
+        memset(gn, 0, sizeof(*gn));
+        gn->owner = cap;
+        gn->id = id;
+        snprintf(gn->mclass, sizeof(gn->mclass), "%s", mclass);
+        gn->proxy = pw_registry_bind(cap->reg, id, type, PW_VERSION_NODE, 0);
+        if (gn->proxy) pw_node_add_listener((struct pw_node *)gn->proxy, &gn->listener, &node_events, gn);
+        return;
+    }
+}
+
+static void unwatch_node(GraphNode *gn) {
+    if (!gn->proxy) return;
+    spa_hook_remove(&gn->listener);
+    pw_proxy_destroy(gn->proxy);
+    gn->proxy = NULL;
+}
+
 static int on_meta_property(void *data, uint32_t subject, const char *key, const char *type, const char *value) {
     (void)subject; (void)type;
     OcAudioCap *cap = (OcAudioCap *)data;
@@ -612,7 +773,7 @@ static void on_cap_global(void *data, uint32_t id, uint32_t permissions,
                           const char *type, uint32_t version, const struct spa_dict *props) {
     (void)permissions; (void)version;
     OcAudioCap *cap = (OcAudioCap *)data;
-    if (!cap->want_voice_sep || !props) return;
+    if (!cap->watch_graph || !props) return;
 
     if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
         const char *mname = spa_dict_lookup(props, "metadata.name");
@@ -630,6 +791,7 @@ static void on_cap_global(void *data, uint32_t id, uint32_t permissions,
         const char *mclass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
         const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
         if (!mclass) return;
+        if (strstr(mclass, "Audio")) watch_node(cap, id, type, mclass);
 
         if (strcmp(mclass, "Audio/Sink") == 0 && name && cap->n_sinks < MAX_TRACKED_NODES) {
             SinkInfo *si = &cap->sinks[cap->n_sinks++];
@@ -673,6 +835,8 @@ static void on_cap_global_remove(void *data, uint32_t id) {
         cap->meta = NULL;
         cap->meta_id = 0;
     }
+    GraphNode *gn = graph_node(cap, id);
+    if (gn) unwatch_node(gn);
     for (size_t i = 0; i < cap->n_sinks; i++) {
         if (cap->sinks[i].id == id) {
             cap->sinks[i] = cap->sinks[--cap->n_sinks];
@@ -719,6 +883,7 @@ OcAudioCap *oc_audio_open(
     cap->want_desktop = want_desktop != 0;
     cap->want_mic = want_mic != 0;
     cap->want_voice_sep = want_desktop && (!desktop_dev || !desktop_dev[0]);
+    cap->watch_graph = cap->want_voice_sep;
     cap->custom_voice_lane = -1;
     if (desktop_dev) snprintf(cap->desktop_dev, sizeof(cap->desktop_dev), "%s", desktop_dev);
     if (mic_dev) snprintf(cap->mic_dev, sizeof(cap->mic_dev), "%s", mic_dev);
@@ -837,7 +1002,8 @@ OcAudioCap *oc_audio_open_custom(
         }
     }
 
-    if (cap->want_voice_sep) {
+    cap->watch_graph = cap->want_voice_sep || n_tracks >= 2;
+    if (cap->watch_graph) {
         cap->reg = pw_core_get_registry(cap->core, PW_VERSION_REGISTRY, 0);
         pw_registry_add_listener(cap->reg, &cap->reg_listener, &cap_reg_events, cap);
     }
@@ -855,6 +1021,7 @@ void oc_audio_close(OcAudioCap *cap) {
             pw_proxy_destroy((struct pw_proxy *)cap->meta);
             cap->meta = NULL;
         }
+        for (size_t i = 0; i < MAX_GRAPH_NODES; i++) unwatch_node(&cap->nodes[i]);
         if (cap->reg) {
             spa_hook_remove(&cap->reg_listener);
             pw_proxy_destroy((struct pw_proxy *)cap->reg);

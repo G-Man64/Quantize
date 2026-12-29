@@ -76,7 +76,7 @@ For readers who want to know what is under the hood:
 | **AMD / Intel GPU** | Zero-copy PipeWire DMA-BUF → VA-API (`DRM_PRIME` → `scale_vaapi` → `h264_vaapi`, `hevc_vaapi`, or `av1_vaapi`). |
 | **CPU fallback** | `libx264`, `libx265`, or `libsvtav1` when no hardware encoder is available. |
 | **Idle efficiency** | Event-driven compositor frames plus H.264 P-skip repeat frames keep constant frame rate with near-zero idle GPU/CPU usage. |
-| **Audio** | PipeWire 48 kHz stereo → 160 kbps AAC, timestamp-anchored to video with silent-frame skipping so audio never drifts. |
+| **Audio** | PipeWire 48 kHz stereo → 320 kbps AAC, timestamp-anchored to video with silent-frame skipping so audio never drifts. |
 | **Smart-Cut editor** | Byte-for-byte H.264 stream copy, re-encoding only the partial leading GOP, plus multi-track AAC remix and faststart MP4 output. |
 | **Desktop & IPC** | KDE `StatusNotifierItem` + `DBusMenu` tray, `GlobalShortcuts` portal, OS-native `org.freedesktop.Notifications` alerts, and a Unix socket at `$XDG_RUNTIME_DIR/quantize.sock`. |
 

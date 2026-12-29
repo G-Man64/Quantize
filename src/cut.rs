@@ -5,9 +5,11 @@
 
 use crate::audio::{MAX_PARTS, PARTS};
 use crate::mp4::{bx, u16b, u32b, zeros, MATRIX};
+use crate::stems::{Pcm, Stems};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 fn bad(t: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, t.to_string())
@@ -41,6 +43,8 @@ pub(crate) struct Track {
     pub samples: Vec<Sample>,
     pub zero: i64,
     pub own: Vec<u8>,
+    /// Its number among the audio streams of the file, as FFmpeg counts them. Streams that are skipped here count too.
+    pub audio_idx: i32,
     pub sets: Vec<u8>,
 }
 
@@ -187,7 +191,7 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
             });
         }
     }
-    Some((nr, Track { video, part: None, name: String::new(), disabled: false, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![] }))
+    Some((nr, Track { video, part: None, name: String::new(), disabled: false, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], audio_idx: 0, sets: vec![] }))
 }
 
 fn mkv(f: &File) -> io::Result<Vec<Track>> {
@@ -212,6 +216,7 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
     let uint = |v: &[u8]| v.iter().fold(0u64, |a, b| a << 8 | *b as u64);
     let mut at = seg;
     let mut cluster = 0u64;
+    let mut audio_idx = 0;
     let stop = seg + n;
     while at + 2 < stop {
         let Ok((id, from, n)) = element(&mut rd, at, stop) else { break };
@@ -223,7 +228,11 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
             0x1654AE6B => {
                 let d = read(&mut rd, from, n)?;
                 for (_, t) in small(&d).into_iter().filter(|e| e.0 == 0xAE) {
-                    if let Some(t) = mkv_track(t) { list.push(t); }
+                    if let Some(mut found) = mkv_track(t) {
+                        found.1.audio_idx = audio_idx;
+                        list.push(found);
+                    }
+                    audio_idx += small(t).iter().any(|e| e.0 == 0x83 && e.1 == [2]) as i32;
                 }
             }
             0xA3 | 0xA1 => {
@@ -312,10 +321,14 @@ pub(crate) fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
     let mvhd = need(moov, b"mvhd")?;
     let movie = be32(mvhd, if version(mvhd)? == 1 { 20 } else { 12 })?.max(1);
     let mut v = vec![];
+    let mut audio_idx = 0;
     for t in boxes(moov).into_iter().filter(|b| &b.0 == b"trak") {
-        if let Some(t) = track(t.2, movie, end)? {
-            v.push(t);
+        if let Some(mut found) = track(t.2, movie, end)? {
+            found.audio_idx = audio_idx;
+            v.push(found);
         }
+        let kind = find(t.2, b"mdia").and_then(|m| find(m.1, b"hdlr")).and_then(|h| h.1.get(8..12));
+        audio_idx += (kind == Some(b"soun")) as i32;
     }
     // Assign part indices for disabled alternate audio tracks:
     // If all alternate tracks match canonical Auto names (Game/Voice/Microphone), keep their 0/1/2 slots;
@@ -437,7 +450,7 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     let name_str = udta_str.unwrap_or_else(|| String::from_utf8_lossy(hdlr_bytes).into_owned());
     let disabled = !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0);
     let part = PARTS.iter().position(|p| *p == name_str).filter(|_| disabled);
-    Ok(Some(Track { video, part, name: name_str, disabled, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![] }))
+    Ok(Some(Track { video, part, name: name_str, disabled, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], audio_idx: 0, sets: vec![] }))
 }
 
 impl Track {
@@ -558,8 +571,34 @@ fn make_aac_track(pcm_f32: &[f32], br: u32, name: String, part: Option<usize>, d
         samples,
         zero: 0,
         own,
+        audio_idx: 0,
         sets: vec![],
     })
+}
+
+/// The independent sounds of the given audio streams over `[a, b]`, the same that the preview plays.
+fn stems(src: &Path, idx: &[Option<i32>; MAX_PARTS], a: f64, b: f64) -> ([Pcm; MAX_PARTS], Stems) {
+    // More than the cut itself, so a short cut finds the same copies as the preview of the whole clip
+    const AROUND: f64 = 20.0;
+    let from = (a - AROUND).max(0.0);
+    let (mut parts, found) = crate::media::decode_stems(src, idx, from, b + AROUND, &AtomicBool::new(false));
+    let sample = |t: f64| ((t - from) * crate::audio::RATE as f64) as usize * 2;
+    for p in parts.iter_mut().flatten() {
+        p.truncate(sample(b));
+        p.drain(..sample(a).min(p.len()));
+    }
+    (parts, found)
+}
+
+fn mix(parts: &[Pcm; MAX_PARTS], how: &Sound) -> Vec<f32> {
+    let mut m = vec![0.0f32; parts.iter().flatten().map(|v| v.len()).max().unwrap_or(0)];
+    for (v, g) in parts.iter().zip(how.parts) {
+        for (dst, &s) in m.iter_mut().zip(v.iter().flatten()) {
+            *dst += s * g;
+        }
+    }
+    m.iter_mut().for_each(|s| *s = louder(*s, how.gain));
+    m
 }
 
 /// Build mixed + optional per-track AAC `Track`s for any FFmpeg-readable media file over `[a, b]`.
@@ -572,33 +611,15 @@ fn decode_and_build_audio_tracks(src: &Path, a: f64, b: f64, how: &Sound) -> io:
         return Ok(vec![]);
     }
     let n = ff_tracks.len().min(MAX_PARTS);
-    let mut decoded: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
-    for tr in ff_tracks.iter().take(n) {
-        decoded.push(crate::media::decode_audio_range(src, tr.audio_idx, a, b));
-    }
-    let max_len = decoded.iter().filter_map(|v| v.as_ref().map(|x| x.len())).max().unwrap_or(0);
-    if max_len == 0 {
+    let (decoded, found) = stems(src, &std::array::from_fn(|k| ff_tracks.get(k).map(|t| t.audio_idx)), a, b);
+    let mix_pcm = mix(&decoded, how);
+    if mix_pcm.is_empty() {
         return Ok(vec![]);
-    }
-
-    let mut mix_pcm = vec![0.0f32; max_len];
-    for (k, dec) in decoded.iter().enumerate() {
-        if let Some(ref v) = dec {
-            let g = how.parts[k];
-            if g > 0.001 {
-                for (dst, &s) in mix_pcm.iter_mut().zip(v.iter()) {
-                    *dst += s * g;
-                }
-            }
-        }
-    }
-    for s in &mut mix_pcm {
-        *s = louder(*s, how.gain);
     }
 
     let mut out_tracks = Vec::new();
     if !how.only_mix && n >= 2 {
-        for (k, dec) in decoded.iter().enumerate() {
+        for (k, dec) in decoded.iter().enumerate().filter(|(k, _)| !found.only_mix[*k]) {
             if let Some(ref v) = dec {
                 let g = how.parts[k] * how.gain;
                 let scaled: Vec<f32> = v.iter().map(|&s| louder(s, g)).collect();
@@ -700,6 +721,8 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
     if how.no_video {
         tracks.retain(|t| !t.video);
     }
+    // The streams of the parts and of the full mix, before any track is dropped
+    let part_idx: [Option<i32>; MAX_PARTS] = std::array::from_fn(|p| tracks.iter().find(|t| !t.video && t.part == Some(p)).map(|t| t.audio_idx));
     if how.only_mix && has_quantize_parts {
         tracks.retain(|t| t.video || t.part.is_none());
     }
@@ -789,50 +812,8 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
         tracks.extend(decode_and_build_audio_tracks(src, a, b, how)?);
     } else if remix {
         let br = if how.bitrate > 0 { how.bitrate } else { AAC_BITRATE };
-        let mut aidx_map: [Option<i32>; MAX_PARTS + 1] = [None; MAX_PARTS + 1];
-        let mut ai = 0i32;
-        for t in &tracks {
-            if !t.video {
-                match t.part {
-                    Some(p) if p < MAX_PARTS => aidx_map[p + 1] = Some(ai),
-                    None => aidx_map[0] = Some(ai),
-                    _ => {}
-                }
-                ai += 1;
-            }
-        }
-        // Decode tracks for [a, b]
-        let mut decoded_parts: [Option<Vec<f32>>; MAX_PARTS] = std::array::from_fn(|_| None);
-        if has_quantize_parts {
-            for p in 0..MAX_PARTS {
-                if let Some(idx) = aidx_map[p + 1] {
-                    decoded_parts[p] = crate::media::decode_audio_range(src, idx, a, b);
-                }
-            }
-        }
-        let mix_pcm = if has_quantize_parts {
-            let max_len = decoded_parts.iter().filter_map(|v| v.as_ref().map(|x| x.len())).max().unwrap_or(0);
-            let mut m = vec![0.0f32; max_len];
-            for p in 0..MAX_PARTS {
-                if let Some(ref v) = decoded_parts[p] {
-                    let g = how.parts[p];
-                    for (dst, &s) in m.iter_mut().zip(v.iter()) {
-                        *dst += s * g;
-                    }
-                }
-            }
-            for s in &mut m {
-                *s = louder(*s, how.gain);
-            }
-            Some(m)
-        } else {
-            crate::media::decode_audio_range(src, aidx_map[0].unwrap_or(-1), a, b).map(|mut v| {
-                for s in &mut v {
-                    *s = louder(*s, how.gain);
-                }
-                v
-            })
-        };
+        let (decoded_parts, _) = stems(src, &part_idx, a, b);
+        let mix_pcm = Some(mix(&decoded_parts, how)).filter(|m| !m.is_empty());
 
         for t in tracks.iter_mut().filter(|t| !t.video) {
             let pcm_opt = match t.part {
@@ -1273,6 +1254,20 @@ mod tests {
         assert!(at4 == 5 && (dur4 - 2.0).abs() < 0.35, "4-track custom remix failed: at={at4} dur={dur4:.2}s");
         let cut_titles = probe_titles(&custom_cut);
         assert_eq!(cut_titles, vec!["Games", "VOIP", "Media", "Easy Effects Source", "Full Mix"]);
+
+        // Discord export: only the full mix, made from the moved sliders
+        let shared = dir.join("custom4_shared.mp4");
+        cut(&custom_src, &shared, 0.5, 2.5, &Sound { only_mix: true, ..snd4 }).unwrap();
+        assert_eq!(crate::media::probe(&shared).unwrap().4, 1, "the sound is lost");
+        let loud = crate::media::decode_audio_range(&shared, 0, 0.0, 0.0).unwrap().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loud > 0.05, "the shared clip is silent: {loud}");
+
+        // Closing a clip while its sound still loads must not touch freed memory
+        for i in 0..24 {
+            let pl = crate::media::Player::open(&custom_src, 0.0).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(i % 8 * 3));
+            drop(pl);
+        }
 
         // Also test native-res streaming Player & single-pass strip on this clip
         let mut pl = crate::media::Player::open(&custom_src, 0.0).unwrap();

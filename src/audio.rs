@@ -1,4 +1,4 @@
-//! Multi-track PipeWire audio capture (48 kHz stereo) + 160 kbps AAC-LC encoding.
+//! Multi-track PipeWire audio capture (48 kHz stereo) + 320 kbps AAC-LC encoding.
 //!
 //! Track 1 ("Quantize"): Full mix (game + voice + mic at `mic_volume` 0-200%) for universal playback.
 //! Alternate tracks ("Game", "Voice", "Microphone"): Emitted whenever >=2 individual tracks
@@ -20,7 +20,8 @@ pub const RATE: i64 = 48000;
 /// Samples in one AAC frame.
 pub const FRAME: i64 = 1024;
 pub const AAC_DELAY: i64 = 0;
-pub const AAC_BITRATE: u32 = 160_000;
+/// Below ~256 kbps FFmpeg's AAC encoder cuts the treble (17 kHz at 160 kbps). Silence costs nothing (`SILENT_FRAME`).
+pub const AAC_BITRATE: u32 = 320_000;
 /// One AAC-LC stereo frame that decodes to silence.
 pub const SILENT_FRAME: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
 const SILENT_BEFORE_SKIP: u32 = 4;
@@ -63,6 +64,7 @@ extern "C" {
     ) -> *mut OcAudioCapOpaque;
     fn oc_audio_has_voice(cap: *mut OcAudioCapOpaque) -> c_int;
     fn oc_audio_has_game_sep(cap: *mut OcAudioCapOpaque) -> c_int;
+    fn oc_audio_in_mix(cap: *mut OcAudioCapOpaque, track: c_int, stream_id: u32) -> c_int;
     fn oc_audio_close(cap: *mut OcAudioCapOpaque);
 }
 
@@ -159,11 +161,13 @@ struct Lane {
     flushed: i64,
     next: i64,
     floor: i64,
+    /// Part of the Full Mix? Not if another track already has this sound.
+    mixed: bool,
 }
 
 impl Lane {
     fn new(flushed: i64) -> Self {
-        Lane { buf: vec![0; RATE as usize * 2], sound_end: 0, flushed, next: i64::MIN / 2, floor: 0 }
+        Lane { buf: vec![0; RATE as usize * 2], sound_end: 0, flushed, next: i64::MIN / 2, floor: 0, mixed: true }
     }
 
     fn packet(&mut self, at: i64, frames: i64, data: Option<&[i16]>, sh: &AudioShared) {
@@ -344,12 +348,38 @@ extern "C" fn audio_pkt_cb(lane: c_int, stream_id: u32, ts_ns: i64, pcm: *const 
         let slice = std::slice::from_raw_parts(pcm, frames as usize * 2);
         // Filter pure digital silence cheaply
         let silent = !slice.iter().any(|&x| x.unsigned_abs() > 1);
-        if let Ok(mut guard) = inbox.try_lock() {
+        // The other side only swaps the list, so this never waits long. A dropped packet would shift the track.
+        if let Ok(mut guard) = inbox.lock() {
             if guard.packets.len() < 1024 {
                 guard.packets.push((lane as usize, stream_id, ts_ns, frames as i64, if silent { vec![] } else { slice.to_vec() }));
             }
         }
     }
+}
+
+/// The next frame of all lanes of a track in `out`, and what of it belongs to the Full Mix added to `mix`.
+fn take_for_mix(lanes: &mut HashMap<u32, Lane>, out: &mut [i16], mix: &mut [i32], tmp: &mut [i16], mic: Option<u32>) -> (bool, bool) {
+    let mut acc = [0i32; FRAME as usize * 2];
+    let (mut any, mut mixed) = (false, false);
+    for lane in lanes.values_mut() {
+        if !lane.take(tmp) || mic.is_some_and(|v| !mic_level(tmp, v)) {
+            continue;
+        }
+        any = true;
+        for (d, &s) in acc.iter_mut().zip(tmp.iter()) {
+            *d += s as i32;
+        }
+        if lane.mixed {
+            mixed = true;
+            for (d, &s) in mix.iter_mut().zip(tmp.iter()) {
+                *d += s as i32;
+            }
+        }
+    }
+    for (d, &s) in out.iter_mut().zip(acc.iter()) {
+        *d = s.clamp(-32768, 32767) as i16;
+    }
+    (any, mixed)
 }
 
 fn take_and_mix(lanes: &mut HashMap<u32, Lane>, out: &mut [i16], tmp: &mut [i16]) -> bool {
@@ -627,28 +657,28 @@ pub fn run_custom(sh: Arc<AudioShared>, start_ns: i64, specs: &[String]) -> Resu
             }
         }
 
+        if n >= 2 {
+            for (t, lanes) in track_lanes.iter_mut().enumerate() {
+                for (sid, lane) in lanes {
+                    lane.mixed = unsafe { oc_audio_in_mix(cap, t as c_int, *sid) != 0 };
+                }
+            }
+        }
+
         let ready = to_pos(crate::recorder::mono_ns()) - margin;
         while clock_flushed + FRAME <= ready {
             clock_flushed += FRAME;
             let mut has = [false; MAX_PARTS];
             let mic_vol = sh.mic_volume.load(Ordering::Relaxed);
+            let mut mix_sum = [0i32; FRAME as usize * 2];
+            let mut mix_has = false;
             for t in 0..n {
-                has[t] = take_and_mix(&mut track_lanes[t], &mut track_pcms[t], &mut tmp_pcm);
-                if has[t] && is_mic[t] {
-                    has[t] = mic_level(&mut track_pcms[t], mic_vol);
-                }
+                let (any, mixed) = take_for_mix(&mut track_lanes[t], &mut track_pcms[t], &mut mix_sum, &mut tmp_pcm, is_mic[t].then_some(mic_vol));
+                has[t] = any;
+                mix_has |= mixed;
             }
-            let mix_has = has[..n].iter().any(|&b| b);
-            if mix_has {
-                for i in 0..mix_pcm.len() {
-                    let mut sum = 0i32;
-                    for t in 0..n {
-                        if has[t] {
-                            sum += track_pcms[t][i] as i32;
-                        }
-                    }
-                    mix_pcm[i] = sum.clamp(-32768, 32767) as i16;
-                }
+            for (d, &s) in mix_pcm.iter_mut().zip(mix_sum.iter()) {
+                *d = s.clamp(-32768, 32767) as i16;
             }
 
             let mut rings = sh.rings.lock().unwrap();
@@ -711,6 +741,22 @@ mod tests {
         assert!(lane.take(&mut out) && out.iter().all(|&x| x == 0)); // frame 1: silent zeros
         assert!(lane.take(&mut out) && out[0] == 1000);              // frame 2: tone!
         assert!(!lane.take(&mut out));                               // frame 3: silent elided!
+    }
+
+    #[test]
+    fn a_copied_source_is_in_its_track_but_not_in_the_mix() {
+        let sh = AudioShared::new(10, Arc::new(AtomicU32::new(100)));
+        let mut lanes: HashMap<u32, Lane> = HashMap::new();
+        for (id, level) in [(1u32, 1000i16), (2, 30)] {
+            let mut l = Lane::new(0);
+            l.mixed = id == 2;
+            l.packet(0, FRAME, Some(&vec![level; FRAME as usize * 2]), &sh);
+            lanes.insert(id, l);
+        }
+        let (mut out, mut tmp) = ([0i16; FRAME as usize * 2], [0i16; FRAME as usize * 2]);
+        let mut mix = [5i32; FRAME as usize * 2];
+        assert_eq!(take_for_mix(&mut lanes, &mut out, &mut mix, &mut tmp, None), (true, true));
+        assert!(out.iter().all(|&x| x == 1030) && mix.iter().all(|&x| x == 35));
     }
 
     #[test]

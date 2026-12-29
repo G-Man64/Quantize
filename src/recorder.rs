@@ -156,10 +156,14 @@ pub fn clip_path(folder: &Path, name: &Naming, game: Option<&str>, time: LocalTi
     p
 }
 
+/// The mean H.264 bitrate. The quality is a share of the best rate for this picture, and a picture with more
+/// pixels per second needs fewer bits for each of them. The best rate for 3440x1440 at 60 fps is 105 Mbps.
 pub fn bitrate_for(w: u32, h: u32, fps: u32, quality: u32) -> u32 {
+    const BEST: f64 = 105e6;
+    const ULTRAWIDE: f64 = 3440.0 * 1440.0 * 60.0;
     let q = quality.clamp(1, 100) as f64 / 100.0;
-    let bits_per_pixel = 0.2 * q * q;
-    ((w as f64 * h as f64 * fps as f64 * bits_per_pixel) as u32).max(300_000)
+    let size = (w as f64 * h as f64 * fps as f64 / ULTRAWIDE).powf(0.75);
+    (BEST * q * size).clamp(300_000.0, 240e6) as u32
 }
 
 pub fn bitrate_for_codec(w: u32, h: u32, fps: u32, quality: u32, codec: VideoCodec) -> u32 {
@@ -816,8 +820,15 @@ mod tests {
 
     #[test]
     fn bitrate_formula() {
-        let b = bitrate_for(1920, 1080, 60, 70);
-        assert!((12_100_000..=12_300_000).contains(&b), "{b}");
-        assert_eq!(bitrate_for(16, 16, 10, 1), 300_000);
+        let mbps = |w, h, fps, q, codec| (bitrate_for_codec(w, h, fps, q, codec) as f64 / 1e6).round() as u32;
+        use VideoCodec::*;
+        // The default quality (70) and "Max" (90) on ultrawide and 1440p
+        assert_eq!((mbps(3440, 1440, 60, 70, Av1), mbps(3440, 1440, 60, 90, Av1)), (50, 64));
+        assert_eq!((mbps(2560, 1440, 60, 70, Av1), mbps(2560, 1440, 60, 90, Av1)), (40, 51));
+        // Older codecs need more, smaller pictures less
+        assert_eq!((mbps(3440, 1440, 60, 70, Hevc), mbps(3440, 1440, 60, 70, H264)), (57, 74));
+        assert_eq!((mbps(1920, 1080, 60, 70, Av1), mbps(1920, 1080, 60, 70, H264)), (26, 38));
+        assert_eq!((mbps(1920, 1080, 60, 60, H264), mbps(1280, 720, 30, 60, H264)), (33, 11));
+        assert_eq!((bitrate_for(16, 16, 10, 1), bitrate_for(7680, 4320, 240, 100)), (300_000, 240_000_000));
     }
 }

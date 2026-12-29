@@ -22,6 +22,7 @@ mod screens;
 mod settings;
 mod share;
 mod sound;
+mod stems;
 mod tidy;
 mod toast;
 mod tray;

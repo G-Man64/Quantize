@@ -362,6 +362,7 @@ int oc_media_decode_audio(const char *path, int audio_idx, double start_s, doubl
     AVPacket *pkt = av_packet_alloc();
     AVFrame *fr = av_frame_alloc();
     double running_t = start_s > 0.1 ? (start_s - 0.1) : 0.0;
+    double file_start = fmt->start_time != AV_NOPTS_VALUE && fmt->start_time > 0 ? (double)fmt->start_time / AV_TIME_BASE : 0.0;
     while (av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == sidx) {
             if (avcodec_send_packet(ctx, pkt) == 0) {
@@ -373,13 +374,20 @@ int oc_media_decode_audio(const char *path, int audio_idx, double start_s, doubl
                     if (end_s > 0.0 && t > end_s + 0.05) { av_packet_unref(pkt); goto done; }
                     if (t + fdur < start_s) continue;
 
-                    int max_out = swr_get_out_samples(swr, fr->nb_samples) + 64;
+                    /* A track that starts late, or has a hole, keeps its place against the video */
+                    double hole = t - file_start - (start_s > 0.0 ? start_s : 0.0) - (double)len / 48000.0;
+                    size_t pad = hole > (len == 0 ? 0.001 : 0.05) && hole < 86400.0 ? (size_t)(hole * 48000.0) : 0;
+
+                    int max_out = swr_get_out_samples(swr, fr->nb_samples) + 64 + (int)pad;
                     if (len + (size_t)max_out > cap) {
                         cap = (len + (size_t)max_out) * 2;
                         float *nb = realloc(buf, cap * 2 * sizeof(float));
                         if (!nb) { free(buf); buf = NULL; av_packet_unref(pkt); goto done; }
                         buf = nb;
                     }
+                    memset(buf + len * 2, 0, pad * 2 * sizeof(float));
+                    len += pad;
+                    max_out -= (int)pad;
                     uint8_t *dst[1] = { (uint8_t *)(buf + len * 2) };
                     int got = swr_convert(swr, dst, max_out, (const uint8_t **)fr->extended_data, fr->nb_samples);
                     if (got > 0) {
@@ -682,6 +690,7 @@ typedef struct {
     float *tracks[OC_MAX_PLAY_PARTS + 1];      /* 0 = mix, 1..6 = separate tracks */
     size_t track_len[OC_MAX_PLAY_PARTS + 1];
     int has_parts;
+    int ready;                                 /* oc_audio_out_start was called */
     size_t pos;                                /* current sample index at 48kHz */
     int playing;
     float master_gain;                         /* 0..2 */
@@ -711,7 +720,7 @@ static void on_play_process(void *userdata) {
     if (n > max_frames) n = max_frames;
 
     pthread_mutex_lock(&o->lock);
-    if (!o->playing || (!o->tracks[0] && !o->has_parts)) {
+    if (!o->playing || !o->ready || (!o->tracks[0] && !o->has_parts)) {
         memset(dst, 0, n * 4);
     } else {
         size_t total = o->track_len[0];
@@ -808,13 +817,27 @@ OcAudioOut *oc_audio_out_open(void) {
     return o;
 }
 
-void oc_audio_out_set_track(OcAudioOut *o, int idx, float *pcm, size_t frames, int has_parts) {
-    if (!o || idx < 0 || idx > OC_MAX_PLAY_PARTS) { free(pcm); return; }
+/* Copies `pcm`. */
+void oc_audio_out_set_track(OcAudioOut *o, int idx, const float *pcm, size_t frames) {
+    if (!o || idx < 0 || idx > OC_MAX_PLAY_PARTS) return;
+    float *copy = malloc(frames * 2 * sizeof(float) + 1);
+    if (!copy) return;
+    if (frames > 0) memcpy(copy, pcm, frames * 2 * sizeof(float));
     pthread_mutex_lock(&o->lock);
-    free(o->tracks[idx]);
-    o->tracks[idx] = pcm;
+    float *old = o->tracks[idx];
+    o->tracks[idx] = copy;
     o->track_len[idx] = frames;
-    if (has_parts >= 0) o->has_parts = has_parts;
+    pthread_mutex_unlock(&o->lock);
+    free(old);
+}
+
+/* Play the mix or the parts now, from `pos_s`, or without a jump if it is negative. */
+void oc_audio_out_start(OcAudioOut *o, int has_parts, double pos_s) {
+    if (!o) return;
+    pthread_mutex_lock(&o->lock);
+    o->has_parts = has_parts;
+    if (pos_s >= 0.0) o->pos = (size_t)(pos_s * 48000.0);
+    o->ready = 1;
     pthread_mutex_unlock(&o->lock);
 }
 
