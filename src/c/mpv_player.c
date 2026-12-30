@@ -490,7 +490,8 @@ int oc_mpv_render_to_gl(OcMpv *m, OcGl *gl, int w, int h, int force_redraw) {
         .h = h,
         .internal_format = 0,
     };
-    int flip_y = 1;
+    /* Offscreen FBO is sampled top-down by gl_present.c (v_uv.y=0 at top edge), so flip_y=0 renders right-side up. */
+    int flip_y = 0;
     int skip_rendering = 0;
     mpv_render_param params[] = {
         { MPV_RENDER_PARAM_OPENGL_FBO, &gl_fbo },
