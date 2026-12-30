@@ -2121,6 +2121,7 @@ impl UiState {
                     }
                     let _ = tx_p.send(WorkerMsg::ExportProgress(Some(frac.clamp(0.0, 1.0)), parts.join(" · ")));
                 }
+                true
             }) {
                 Ok((out, _lost)) => {
                     let copied = media::copy_files_to_clipboard(&[out.clone()]);
@@ -3043,7 +3044,7 @@ impl UiState {
             Action::CompressRetryFailed => self.retry_failed_compress(),
             Action::CompressCancel => {
                 self.compress_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.notify("Cancelling after current clip...", false);
+                self.notify("Cancelling...", false);
             }
             Action::CompressClearBatch => {
                 if !self.compress_running {

@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use crate::audio::{MAX_PARTS, PARTS};
+use crate::media::{Rate, Shape};
 use crate::mp4::{bx, u16b, u32b, zeros, MATRIX};
 use crate::stems::{Pcm, Stems};
 use std::fs::File;
@@ -469,6 +470,9 @@ pub fn louder(x: f32, gain: f32) -> f32 {
     if a <= 0.8 { v } else { v.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh()) }
 }
 
+/// The bitrate of sound that is encoded without a limit.
+pub const MAX_SOUND: u32 = crate::audio::AAC_BITRATE;
+
 /// Audio remix configuration for Smart-Cut and Discord Share.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Sound {
@@ -696,9 +700,9 @@ fn cut_via_ffmpeg(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Re
         .clamp(2_000_000.0, 80_000_000.0) as u32;
 
     let tmp_vid = out.with_extension(format!("ffvid-{}.mp4", std::process::id()));
-    if let Err(e) = crate::media::transcode_video(src, &tmp_vid, a, b, dw, dh, dfps, target_bps, false, &|_| {}) {
+    if let Err(e) = crate::media::encode_video(src, &tmp_vid, (a, b), Shape { w: dw, h: dh, fps: dfps }, Rate::Fast(target_bps), false, &|_| true) {
         let _ = std::fs::remove_file(&tmp_vid);
-        return Err(bad(&e));
+        return Err(bad(&format!("transcode failed: {e:?}")));
     }
 
     let mut vf = File::open(&tmp_vid)?;
@@ -911,6 +915,12 @@ pub fn join(video_src: &Path, audio_src: Option<&Path>, out: &Path) -> io::Resul
     let mut vf = File::open(video_src)?;
     let (ftyp, mut tracks) = index(&mut vf)?;
     tracks.retain(|t| t.video);
+    for t in &mut tracks {
+        // No edit list is written, so take the delay of reordered frames out of their times.
+        // Otherwise the picture is late against the sound.
+        let zero = std::mem::take(&mut t.zero) as i32;
+        t.samples.iter_mut().for_each(|s| s.shift -= zero);
+    }
     if let Some(ap) = audio_src {
         let mut af = File::open(ap)?;
         let (_, mut atracks) = index(&mut af)?;
@@ -1236,7 +1246,7 @@ mod tests {
         assert!(status.success(), "ffmpeg reported decode errors on Smart-Cut splice");
 
         // 2. Copy for Discord under 10 MB
-        let (share_out, _) = crate::share::small(&src, 0.0, 3.0, &Sound::SAME, 10, &|_| {}).unwrap();
+        let (share_out, _) = crate::share::small(&src, 0.0, 3.0, &Sound::SAME, 10, &|_| true).unwrap();
         assert!(share_out.exists());
         assert!(std::fs::metadata(&share_out).unwrap().len() < 10 * 1_000_000);
         let _ = std::fs::remove_file(&share_out);
@@ -1447,6 +1457,7 @@ mod tests {
             if f > 0.0 {
                 saw_progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            true
         }).expect("small_to WebM failed");
         assert!(comp_out.starts_with(&comp_dir));
         assert!(comp_out.exists());

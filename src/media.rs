@@ -7,7 +7,7 @@
 use crate::gfx::Img;
 #[allow(unused_imports)]
 pub use crate::player::{LoopMode, Player, PlayerStats};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -55,7 +55,48 @@ pub fn is_video_ext(path: &Path) -> bool {
     VIDEO_EXTS.contains(&ext.as_str())
 }
 
-type OcProgressCb = extern "C" fn(frac: f32, userdata: *mut c_void);
+type OcProgressCb = extern "C" fn(frac: f32, userdata: *mut c_void) -> c_int;
+
+#[repr(C)]
+struct OcRate {
+    mode: c_int,
+    crf: f32,
+    preset: *const c_char,
+    stats: *const c_char,
+    bytes: u64,
+}
+
+/// How [`encode_video`] spends its bits.
+#[derive(Clone, Copy)]
+pub enum Rate<'a> {
+    /// One quick pass at a bitrate: NVENC, else libx264.
+    Fast(u32),
+    /// libx264: measure the clip into a stats file for the second pass. Writes no video.
+    Pass1 { bitrate: u32, preset: &'a CStr, stats: &'a Path },
+    /// libx264: spend the bitrate where the first pass found that it is needed.
+    Pass2 { bitrate: u32, preset: &'a CStr, stats: &'a Path },
+    /// libx264: find out how many bytes a constant quality needs. Writes no video.
+    Probe { crf: f32, preset: &'a CStr },
+    /// One pass of NVENC at its best quality.
+    Gpu(u32),
+}
+
+/// The picture that [`encode_video`] makes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shape {
+    pub w: u32,
+    pub h: u32,
+    pub fps: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EncodeError {
+    /// This FFmpeg does not have the encoder, or the GPU does not take the video.
+    NoEncoder,
+    /// The progress callback asked to stop.
+    Stopped,
+    Failed,
+}
 
 extern "C" {
     fn oc_media_probe(path: *const c_char, w: *mut u32, h: *mut u32, fps: *mut f64, dur: *mut f64, atracks: *mut u32) -> c_int;
@@ -75,6 +116,7 @@ extern "C" {
         dst_fps: u32,
         bitrate: u32,
         each_frame: c_int,
+        rate: *mut OcRate,
         cb: OcProgressCb,
         userdata: *mut c_void,
     ) -> c_int;
@@ -531,36 +573,56 @@ pub fn decode_stems(path: &Path, idx: &[Option<i32>; crate::audio::MAX_PARTS], s
     (parts, stems)
 }
 
-extern "C" fn prog_trampoline(frac: f32, userdata: *mut c_void) {
-    if userdata.is_null() { return; }
+extern "C" fn prog_trampoline(frac: f32, userdata: *mut c_void) -> c_int {
+    if userdata.is_null() { return 1; }
     unsafe {
-        let cb = &*(userdata as *const &dyn Fn(f32));
-        cb(frac.clamp(0.0, 1.0));
+        let cb = &*(userdata as *const &dyn Fn(f32) -> bool);
+        cb(frac.clamp(0.0, 1.0)) as c_int
     }
 }
 
-pub fn transcode_video(
+/// Encode the picture of `[a, b)` to an H.264 MP4 and return the size of its frames in bytes.
+/// `each_frame` keeps every source frame as it is, whatever its time. `step` gets the progress
+/// and returns `false` to stop.
+pub fn encode_video(
     src: &Path,
     out: &Path,
-    a: f64,
-    b: f64,
-    dst_w: u32,
-    dst_h: u32,
-    dst_fps: u32,
-    bitrate: u32,
+    (a, b): (f64, f64),
+    shape: Shape,
+    rate: Rate,
     each_frame: bool,
-    step: &dyn Fn(f32),
-) -> Result<(), String> {
-    let cs = CString::new(src.as_os_str().as_bytes()).map_err(|_| "bad src path")?;
-    let co = CString::new(out.as_os_str().as_bytes()).map_err(|_| "bad out path")?;
-    let ud = &step as *const &dyn Fn(f32) as *mut c_void;
+    step: &dyn Fn(f32) -> bool,
+) -> Result<u64, EncodeError> {
+    let path = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| EncodeError::Failed);
+    let (cs, co) = (path(src)?, path(out)?);
+    let (mode, bitrate, crf, preset, stats) = match rate {
+        Rate::Fast(br) => (0, br, 0.0, None, None),
+        Rate::Pass1 { bitrate, preset, stats } => (1, bitrate, 0.0, Some(preset), Some(stats)),
+        Rate::Pass2 { bitrate, preset, stats } => (2, bitrate, 0.0, Some(preset), Some(stats)),
+        Rate::Probe { crf, preset } => (3, 0, crf, Some(preset), None),
+        Rate::Gpu(br) => (4, br, 0.0, None, None),
+    };
+    let stats = stats.map(path).transpose()?;
+    let mut how = OcRate {
+        mode,
+        crf,
+        preset: preset.map_or(std::ptr::null(), |p| p.as_ptr()),
+        stats: stats.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+        bytes: 0,
+    };
+    let ud = &step as *const &dyn Fn(f32) -> bool as *mut c_void;
     let rc = unsafe {
         oc_media_transcode_video(
-            cs.as_ptr(), co.as_ptr(), a, b, dst_w, dst_h, dst_fps, bitrate,
-            each_frame as c_int, prog_trampoline, ud,
+            cs.as_ptr(), co.as_ptr(), a, b, shape.w, shape.h, shape.fps, bitrate,
+            each_frame as c_int, &mut how, prog_trampoline, ud,
         )
     };
-    if rc == 0 { Ok(()) } else { Err(format!("transcode failed ({rc})")) }
+    match rc {
+        0 => Ok(how.bytes),
+        -2 => Err(EncodeError::NoEncoder),
+        -3 => Err(EncodeError::Stopped),
+        _ => Err(EncodeError::Failed),
+    }
 }
 
 /// Copy file URI(s) to Wayland (`wl-copy`) or X11 (`xclip`) clipboard as `text/uri-list`

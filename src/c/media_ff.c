@@ -536,202 +536,234 @@ int oc_media_waveform(const char *path, int audio_idx, float *out_bins, uint32_t
     return 0;
 }
 
-/* ------------------------- Hardware Transcode for Smart-Cut & Discord Share ------------------------- */
+/* ------------------------- Transcode for Smart-Cut & Discord Share ------------------------- */
 
-typedef void (*OcProgressCb)(float frac, void *userdata);
+/* Returns 0 to stop the transcode. */
+typedef int (*OcProgressCb)(float frac, void *userdata);
 
-/* Transcode video stream from [a, b] to H.264 MP4 using h264_nvenc -> h264_vaapi -> libx264 */
+enum {
+    OC_RATE_FAST = 0,  /* one quick pass at a bitrate: h264_nvenc, else libx264 */
+    OC_RATE_PASS1 = 1, /* libx264: measure the whole clip into `stats`, write no video */
+    OC_RATE_PASS2 = 2, /* libx264: spend the bitrate where `stats` says it is needed */
+    OC_RATE_PROBE = 3, /* libx264: how many bytes does constant quality `crf` need? writes no video */
+    OC_RATE_GPU = 4,   /* h264_nvenc at its best quality, for FFmpeg builds without libx264 */
+};
+
+typedef struct {
+    int mode;
+    float crf;
+    const char *preset;
+    const char *stats;
+    uint64_t bytes; /* out: size of the encoded pictures */
+} OcRate;
+
+#define OC_ERR_NO_ENCODER (-2)
+#define OC_ERR_STOPPED (-3)
+
+static AVCodecContext *open_h264(const char *name, const AVCodecParameters *src, const OcRate *rate,
+                                 uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate, int each_frame) {
+    const AVCodec *enc = avcodec_find_encoder_by_name(name);
+    if (!enc) return NULL;
+    AVCodecContext *c = avcodec_alloc_context3(enc);
+    if (!c) return NULL;
+    int nvenc = strcmp(name, "h264_nvenc") == 0;
+    c->width = (int)w;
+    c->height = (int)h;
+    c->time_base = (AVRational){1, (int)fps};
+    c->framerate = (AVRational){(int)fps, 1};
+    c->pix_fmt = AV_PIX_FMT_NV12;
+    c->color_primaries = AVCOL_PRI_BT709;
+    c->color_trc = AVCOL_TRC_BT709;
+    c->colorspace = AVCOL_SPC_BT709;
+    c->color_range = AVCOL_RANGE_MPEG;
+    c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+
+    const char *profile = "high";
+    if (each_frame && src->codec_id == AV_CODEC_ID_H264) {
+        if (src->profile == AV_PROFILE_H264_BASELINE || src->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE) {
+            profile = "baseline";
+        } else if (src->profile == AV_PROFILE_H264_MAIN) {
+            profile = "main";
+        }
+    }
+    av_opt_set(c->priv_data, "profile", profile, 0);
+
+    if (rate->mode == OC_RATE_FAST) {
+        c->bit_rate = bitrate;
+        c->rc_max_rate = (int64_t)bitrate * 2;
+        c->rc_buffer_size = (int)FFMIN((int64_t)bitrate * 2, INT32_MAX);
+        c->gop_size = (int)(fps * 2);
+        c->max_b_frames = each_frame ? 0 : 2;
+        av_opt_set(c->priv_data, "preset", nvenc ? "p4" : "veryfast", 0);
+        if (nvenc) av_opt_set(c->priv_data, "rc", "vbr", 0);
+    } else {
+        /* A keyframe costs many times more than other frames, so only place them for seeking and scene cuts. */
+        c->gop_size = (int)(fps * 5);
+        if (rate->mode == OC_RATE_PROBE) {
+            av_opt_set_double(c->priv_data, "crf", rate->crf, 0);
+        } else {
+            c->bit_rate = bitrate;
+        }
+        if (nvenc) {
+            c->rc_max_rate = (int64_t)bitrate * 2;
+            c->rc_buffer_size = (int)FFMIN((int64_t)bitrate * 2, INT32_MAX);
+            av_opt_set(c->priv_data, "preset", "p7", 0);
+            av_opt_set(c->priv_data, "tune", "hq", 0);
+            av_opt_set(c->priv_data, "rc", "vbr", 0);
+            av_opt_set(c->priv_data, "multipass", "fullres", 0);
+            av_opt_set_int(c->priv_data, "spatial-aq", 1, 0);
+            av_opt_set_int(c->priv_data, "rc-lookahead", 32, 0);
+        } else {
+            av_opt_set(c->priv_data, "preset", rate->preset ? rate->preset : "slower", 0);
+        }
+        if (rate->mode == OC_RATE_PASS1 || rate->mode == OC_RATE_PASS2) {
+            c->flags |= rate->mode == OC_RATE_PASS1 ? AV_CODEC_FLAG_PASS1 : AV_CODEC_FLAG_PASS2;
+            av_opt_set(c->priv_data, "stats", rate->stats, 0);
+            /* As many reference frames as hardware decoders must support: level 4.2 up to 1080p, else 5.1. */
+            int mbs = (int)(((w + 15) / 16) * ((h + 15) / 16));
+            c->refs = av_clip((mbs <= 8704 ? 34816 : 184320) / mbs, 1, 8);
+        }
+    }
+    if (avcodec_open2(c, enc, NULL) < 0) avcodec_free_context(&c);
+    return c;
+}
+
+/* Send one frame (or NULL to flush) and write every packet that comes out. */
+static int encode_write(AVCodecContext *ectx, AVFrame *fr, AVPacket *pkt, AVFormatContext *ofmt, AVStream *ost,
+                        OcRate *rate, int64_t *written) {
+    int rc = avcodec_send_frame(ectx, fr);
+    if (rc < 0 && rc != AVERROR_EOF) return rc;
+    while ((rc = avcodec_receive_packet(ectx, pkt)) == 0) {
+        if (pkt->duration <= 0) pkt->duration = 1; /* else the last frame has no length */
+        av_packet_rescale_ts(pkt, ectx->time_base, ost->time_base);
+        pkt->stream_index = ost->index;
+        rate->bytes += (uint64_t)pkt->size;
+        rc = av_interleaved_write_frame(ofmt, pkt);
+        av_packet_unref(pkt);
+        if (rc < 0) return rc;
+        (*written)++;
+    }
+    return rc == AVERROR(EAGAIN) || rc == AVERROR_EOF ? 0 : rc;
+}
+
+/* Transcode the video stream from [a, b) to an H.264 MP4. `out_path` is unused by the modes that write no video. */
 int oc_media_transcode_video(
     const char *src_path, const char *out_path,
     double a, double b,
     uint32_t dst_w, uint32_t dst_h, uint32_t dst_fps, uint32_t bitrate,
-    int each_frame, OcProgressCb cb, void *userdata
+    int each_frame, OcRate *rate, OcProgressCb cb, void *userdata
 ) {
     av_log_set_level(AV_LOG_ERROR);
-    AVFormatContext *ifmt = NULL;
+    int ret = -1;
+    int no_file = rate->mode == OC_RATE_PASS1 || rate->mode == OC_RATE_PROBE;
+    AVFormatContext *ifmt = NULL, *ofmt = NULL;
+    AVCodecContext *dctx = NULL, *ectx = NULL;
+    struct SwsContext *sws = NULL;
+    AVFrame *fr = NULL, *nv12 = NULL;
+    AVPacket *ipkt = NULL, *opkt = NULL;
+    AVDictionary *opts = NULL;
+    rate->bytes = 0;
+
     if (avformat_open_input(&ifmt, src_path, NULL, NULL) < 0) return -1;
-    if (avformat_find_stream_info(ifmt, NULL) < 0) { avformat_close_input(&ifmt); return -1; }
+    if (avformat_find_stream_info(ifmt, NULL) < 0) goto done;
 
     int vidx = av_find_best_stream(ifmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (vidx < 0) { avformat_close_input(&ifmt); return -1; }
+    if (vidx < 0) goto done;
     AVStream *ist = ifmt->streams[vidx];
     const AVCodec *dec = avcodec_find_decoder(ist->codecpar->codec_id);
-    if (!dec) { avformat_close_input(&ifmt); return -1; }
-
-    AVCodecContext *dctx = avcodec_alloc_context3(dec);
+    if (!dec) goto done;
+    dctx = avcodec_alloc_context3(dec);
     avcodec_parameters_to_context(dctx, ist->codecpar);
-    dctx->thread_count = 4;
-    if (avcodec_open2(dctx, dec, NULL) < 0) {
-        avcodec_free_context(&dctx);
-        avformat_close_input(&ifmt);
-        return -1;
-    }
+    dctx->thread_count = rate->mode == OC_RATE_FAST ? 4 : 0;
+    if (avcodec_open2(dctx, dec, NULL) < 0) goto done;
 
-    /* Try h264_nvenc first, then libx264 */
-    const AVCodec *enc = avcodec_find_encoder_by_name("h264_nvenc");
-    AVCodecContext *ectx = NULL;
-    int opened = 0;
-    const char *candidates[2] = { "h264_nvenc", "libx264" };
-    for (int ci = 0; ci < 2 && !opened; ci++) {
-        enc = avcodec_find_encoder_by_name(candidates[ci]);
-        if (!enc) continue;
-        ectx = avcodec_alloc_context3(enc);
-        ectx->width = (int)dst_w;
-        ectx->height = (int)dst_h;
-        ectx->time_base = (AVRational){1, (int)dst_fps};
-        ectx->framerate = (AVRational){(int)dst_fps, 1};
-        ectx->pix_fmt = AV_PIX_FMT_NV12;
-        ectx->bit_rate = bitrate;
-        ectx->rc_max_rate = bitrate * 2;
-        ectx->rc_buffer_size = bitrate * 2;
-        ectx->gop_size = (int)(dst_fps * 2);
-        ectx->max_b_frames = each_frame ? 0 : 2;
-        ectx->color_primaries = AVCOL_PRI_BT709;
-        ectx->color_trc = AVCOL_TRC_BT709;
-        ectx->colorspace = AVCOL_SPC_BT709;
-        ectx->color_range = AVCOL_RANGE_MPEG;
-        ectx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        const char *profile = "high";
-        if (each_frame && ist->codecpar->codec_id == AV_CODEC_ID_H264) {
-            if (ist->codecpar->profile == AV_PROFILE_H264_BASELINE ||
-                ist->codecpar->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE) {
-                profile = "baseline";
-            } else if (ist->codecpar->profile == AV_PROFILE_H264_MAIN) {
-                profile = "main";
-            }
-        }
-        if (strcmp(candidates[ci], "h264_nvenc") == 0) {
-            av_opt_set(ectx->priv_data, "preset", "p4", 0);
-            av_opt_set(ectx->priv_data, "rc", "vbr", 0);
-            av_opt_set(ectx->priv_data, "profile", profile, 0);
-        } else {
-            av_opt_set(ectx->priv_data, "preset", "veryfast", 0);
-            av_opt_set(ectx->priv_data, "profile", profile, 0);
-        }
-        if (avcodec_open2(ectx, enc, NULL) == 0) {
-            opened = 1;
-        } else {
-            avcodec_free_context(&ectx);
-        }
+    if (rate->mode == OC_RATE_FAST || rate->mode == OC_RATE_GPU) {
+        ectx = open_h264("h264_nvenc", ist->codecpar, rate, dst_w, dst_h, dst_fps, bitrate, each_frame);
     }
-    if (!opened) {
-        avcodec_free_context(&dctx);
-        avformat_close_input(&ifmt);
-        return -1;
+    if (!ectx && rate->mode != OC_RATE_GPU) {
+        ectx = open_h264("libx264", ist->codecpar, rate, dst_w, dst_h, dst_fps, bitrate, each_frame);
     }
+    if (!ectx) { ret = OC_ERR_NO_ENCODER; goto done; }
 
-    AVFormatContext *ofmt = NULL;
-    if (avformat_alloc_output_context2(&ofmt, NULL, "mp4", out_path) < 0) {
-        avcodec_free_context(&ectx);
-        avcodec_free_context(&dctx);
-        avformat_close_input(&ifmt);
-        return -1;
-    }
+    if (avformat_alloc_output_context2(&ofmt, NULL, no_file ? "null" : "mp4", no_file ? NULL : out_path) < 0) goto done;
     AVStream *ost = avformat_new_stream(ofmt, NULL);
     avcodec_parameters_from_context(ost->codecpar, ectx);
     ost->time_base = ectx->time_base;
-
-    if (avio_open(&ofmt->pb, out_path, AVIO_FLAG_WRITE) < 0) {
-        avformat_free_context(ofmt);
-        avcodec_free_context(&ectx);
-        avcodec_free_context(&dctx);
-        avformat_close_input(&ifmt);
-        return -1;
-    }
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "movflags", "+faststart", 0);
-    if (avformat_write_header(ofmt, &opts) < 0) {
-        av_dict_free(&opts);
-        avio_closep(&ofmt->pb);
-        avformat_free_context(ofmt);
-        avcodec_free_context(&ectx);
-        avcodec_free_context(&dctx);
-        avformat_close_input(&ifmt);
-        return -1;
-    }
-    av_dict_free(&opts);
+    if (!no_file && avio_open(&ofmt->pb, out_path, AVIO_FLAG_WRITE) < 0) goto done;
+    if (!no_file) av_dict_set(&opts, "movflags", "+faststart", 0);
+    if (avformat_write_header(ofmt, &opts) < 0) goto done;
 
     if (a > 0.05) {
         av_seek_frame(ifmt, -1, (int64_t)(a * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(dctx);
     }
 
-    struct SwsContext *sws = NULL;
-    AVFrame *fr = av_frame_alloc();
-    AVFrame *nv12 = av_frame_alloc();
+    fr = av_frame_alloc();
+    nv12 = av_frame_alloc();
     nv12->format = AV_PIX_FMT_NV12;
     nv12->width = (int)dst_w;
     nv12->height = (int)dst_h;
-    av_frame_get_buffer(nv12, 32);
+    if (av_frame_get_buffer(nv12, 32) < 0) goto done;
+    ipkt = av_packet_alloc();
+    opkt = av_packet_alloc();
 
-    AVPacket *ipkt = av_packet_alloc();
-    AVPacket *opkt = av_packet_alloc();
+    int sws_how = rate->mode == OC_RATE_FAST ? SWS_BILINEAR : SWS_LANCZOS | SWS_ACCURATE_RND;
     int64_t last_n = -1;
-    int64_t total_written = 0;
+    int64_t written = 0;
+    int past_end = 0;
 
-    while (av_read_frame(ifmt, ipkt) >= 0) {
-        if (ipkt->stream_index != vidx) { av_packet_unref(ipkt); continue; }
-        if (avcodec_send_packet(dctx, ipkt) == 0) {
-            while (avcodec_receive_frame(dctx, fr) == 0) {
-                int64_t pts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
-                double t = pts_val != AV_NOPTS_VALUE ? (double)pts_val * av_q2d(ist->time_base) : 0.0;
-                if (t < a - 0.002) continue;
-                if (t >= b - 0.001) { av_packet_unref(ipkt); goto flush_enc; }
-
-                int64_t n = each_frame ? (last_n + 1) : (int64_t)floor((t - a) * (double)dst_fps + 0.01);
-                if (n <= last_n) continue;
-
-                if (!sws) {
-                    sws = sws_getContext(fr->width, fr->height, (enum AVPixelFormat)fr->format,
-                                         (int)dst_w, (int)dst_h, AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
-                }
-                av_frame_make_writable(nv12);
-                sws_scale(sws, (const uint8_t *const *)fr->data, fr->linesize, 0, fr->height, nv12->data, nv12->linesize);
-                nv12->color_primaries = AVCOL_PRI_BT709;
-                nv12->color_trc = AVCOL_TRC_BT709;
-                nv12->colorspace = AVCOL_SPC_BT709;
-                nv12->color_range = AVCOL_RANGE_MPEG;
-
-                for (int64_t k = last_n + 1; k <= n; k++) {
-                    nv12->pts = k;
-                    if (avcodec_send_frame(ectx, nv12) == 0) {
-                        while (avcodec_receive_packet(ectx, opkt) == 0) {
-                            av_packet_rescale_ts(opkt, ectx->time_base, ost->time_base);
-                            opkt->stream_index = ost->index;
-                            av_interleaved_write_frame(ofmt, opkt);
-                            av_packet_unref(opkt);
-                            total_written++;
-                        }
-                    }
-                }
-                last_n = n;
-                if (cb && b > a) cb((float)((t - a) / (b - a)), userdata);
-            }
-        }
+    while (!past_end) {
+        /* At the end of the file, a NULL packet makes the decoder give back the frames that it still holds. */
+        int eof = av_read_frame(ifmt, ipkt) < 0;
+        if (!eof && ipkt->stream_index != vidx) { av_packet_unref(ipkt); continue; }
+        int sent = avcodec_send_packet(dctx, eof ? NULL : ipkt);
         av_packet_unref(ipkt);
+        while ((sent == 0 || eof) && avcodec_receive_frame(dctx, fr) == 0) {
+            int64_t pts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
+            double t = pts_val != AV_NOPTS_VALUE ? (double)pts_val * av_q2d(ist->time_base) : 0.0;
+            if (t < a - 0.002) continue;
+            if (t >= b - 0.001) { past_end = 1; break; }
+
+            int64_t n = each_frame ? (last_n + 1) : (int64_t)floor((t - a) * (double)dst_fps + 0.01);
+            if (n <= last_n) continue;
+
+            sws = sws_getCachedContext(sws, fr->width, fr->height, (enum AVPixelFormat)fr->format,
+                                       (int)dst_w, (int)dst_h, AV_PIX_FMT_NV12, sws_how, NULL, NULL, NULL);
+            if (!sws || av_frame_make_writable(nv12) < 0) goto done;
+            sws_scale(sws, (const uint8_t *const *)fr->data, fr->linesize, 0, fr->height, nv12->data, nv12->linesize);
+            nv12->color_primaries = AVCOL_PRI_BT709;
+            nv12->color_trc = AVCOL_TRC_BT709;
+            nv12->colorspace = AVCOL_SPC_BT709;
+            nv12->color_range = AVCOL_RANGE_MPEG;
+
+            for (int64_t k = last_n + 1; k <= n; k++) {
+                nv12->pts = k;
+                if (encode_write(ectx, nv12, opkt, ofmt, ost, rate, &written) < 0) goto done;
+            }
+            last_n = n;
+            if (cb && b > a && !cb((float)((t - a) / (b - a)), userdata)) { ret = OC_ERR_STOPPED; goto done; }
+        }
+        if (eof) break;
     }
 
-flush_enc:
-    avcodec_send_frame(ectx, NULL);
-    while (avcodec_receive_packet(ectx, opkt) == 0) {
-        av_packet_rescale_ts(opkt, ectx->time_base, ost->time_base);
-        opkt->stream_index = ost->index;
-        av_interleaved_write_frame(ofmt, opkt);
-        av_packet_unref(opkt);
-        total_written++;
-    }
+    if (encode_write(ectx, NULL, opkt, ofmt, ost, rate, &written) < 0) goto done;
+    if (av_write_trailer(ofmt) < 0) goto done;
+    ret = written > 0 ? 0 : -1;
 
-    av_write_trailer(ofmt);
+done:
+    av_dict_free(&opts);
     if (sws) sws_freeContext(sws);
     av_packet_free(&ipkt);
     av_packet_free(&opkt);
     av_frame_free(&fr);
     av_frame_free(&nv12);
-    avio_closep(&ofmt->pb);
-    avformat_free_context(ofmt);
+    if (ofmt) {
+        if (!no_file) avio_closep(&ofmt->pb);
+        avformat_free_context(ofmt);
+    }
+    /* Closing a first pass also finishes its stats file. */
     avcodec_free_context(&ectx);
     avcodec_free_context(&dctx);
     avformat_close_input(&ifmt);
-    return total_written > 0 ? 0 : -1;
+    return ret;
 }
-
