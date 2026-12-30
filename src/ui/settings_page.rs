@@ -392,9 +392,9 @@ impl UiState {
         ];
         let (text, on) = settings::name_parts(&s.name);
         let parts = ["Game", "Date", "Time"].iter().enumerate().map(|(i, n)| (n.to_string(), on[i], Action::ToggleNameToken(i))).collect();
-        let game = "Counter-Strike 2";
-        let example = settings::clip_name(&s.name, Some(game), settings::LocalTime::now(), s.date);
-        let example = if s.folders { format!("{game}/{example}.mp4") } else { format!("{example}.mp4") };
+        // The file name only: with a game subfolder in front, the game would show twice
+        let example = settings::clip_name(&s.name, Some("Counter-Strike 2"), settings::LocalTime::now(), s.date);
+        let example = format!("{example}.mp4");
         let date = DATES.get(s.date as usize).copied().unwrap_or(DATES[0]).to_string();
         let rows2 = vec![
             row("Name parts", "Toggle tokens", Ctl::Choices(parts, None)),
