@@ -620,6 +620,7 @@ struct UiState {
     search: String,
     search_focus: bool,
     renaming: Option<RenameState>,
+    topbar_drew_rename: bool,
     editing: Option<Edit>,
     menu: Option<OpenMenu>,
     section: Section,
@@ -810,6 +811,7 @@ impl UiState {
             search: String::new(),
             search_focus: false,
             renaming: None,
+            topbar_drew_rename: false,
             editing: None,
             menu: None,
             section: Section::General,
@@ -1361,7 +1363,7 @@ impl UiState {
             self.trim_b = pl.duration;
             pl.loop_a = 0.0;
             pl.loop_b = pl.duration;
-            pl.loop_selection = true;
+            pl.set_loop_mode(media::LoopMode::LoopSelection);
             pl.sync_audio(None);
             self.editor_zoom = 1.0;
             self.editor_view_start = 0.0;
@@ -1971,7 +1973,9 @@ impl UiState {
                         if let Some(ref mut pl) = self.player {
                             pl.loop_a = 0.0;
                             pl.loop_b = dur;
-                            pl.loop_selection = true;
+                            if pl.loop_mode == media::LoopMode::FullVideo {
+                                pl.set_loop_mode(media::LoopMode::LoopSelection);
+                            }
                             pl.sync_audio(None);
                         }
                         self.editor_zoom = 1.0;
@@ -2167,7 +2171,9 @@ impl UiState {
                     if pl.speed <= 0.0 {
                         pl.speed = 1.0;
                     }
-                    pl.loop_selection = true;
+                    if pl.loop_mode == media::LoopMode::FullVideo {
+                        pl.set_loop_mode(media::LoopMode::LoopSelection);
+                    }
                     pl.seek(target);
                     pl.set_playing(true);
                     self.editor_ensure_visible(target, dur);
@@ -2175,9 +2181,20 @@ impl UiState {
             }
             Action::ToggleLoopSelection => {
                 if let Some(ref mut pl) = self.player {
-                    let next = !pl.loop_selection;
-                    pl.set_loop_selection(next);
-                    self.show_osd(if next { "Loop: On" } else { "Loop: Off" });
+                    let (next, msg) = if self.page == Page::Editor {
+                        match pl.loop_mode {
+                            media::LoopMode::LoopSelection => (media::LoopMode::PlayOnce, "Play selection once & pause"),
+                            media::LoopMode::PlayOnce => (media::LoopMode::FullVideo, "Full video"),
+                            media::LoopMode::FullVideo => (media::LoopMode::LoopSelection, "Loop selection"),
+                        }
+                    } else {
+                        match pl.loop_mode {
+                            media::LoopMode::LoopSelection => (media::LoopMode::PlayOnce, "Play once & pause"),
+                            media::LoopMode::PlayOnce | media::LoopMode::FullVideo => (media::LoopMode::LoopSelection, "Loop: On"),
+                        }
+                    };
+                    pl.set_loop_mode(next);
+                    self.show_osd(msg);
                 }
             }
             Action::CycleSpeed => {
@@ -2815,6 +2832,7 @@ impl UiState {
         }
         self.hits.clear();
         self.video_rect = None;
+        self.topbar_drew_rename = false;
         c.clear(FRAME);
 
         // An open list or dialog covers what is below it: nothing there reacts to the mouse.
@@ -2857,6 +2875,25 @@ impl UiState {
         c.set_alpha(1.0);
 
         self.mouse = mouse;
+        // If renaming the active clip in Viewer/Editor while top-bar tabs or fullscreen hid the inline title box,
+        // show a sleek floating rename pill at the top center so Ctrl+R works in every layout.
+        if matches!(self.page, Page::Viewer | Page::Editor) && !self.topbar_drew_rename {
+            if let Some(active_path) = self.player.as_ref().map(|p| p.path.clone()) {
+                if self.renaming.as_ref().is_some_and(|ren| ren.path == active_path) {
+                    let pw = 420.0f32.min(main.w - 32.0);
+                    let ph = 42.0;
+                    let pop = r(main.x + (main.w - pw) * 0.5, main.y + 14.0, pw, ph);
+                    c.shadow(pop, 10.0, 14.0, 0.72);
+                    c.fill(pop, 10.0, C(0x161616, 0.98));
+                    c.ring(pop.grow(-0.5), 9.5, wa(0.24), 1.0);
+                    let _ = self.hit_ex(pop, Action::Nop, CursorIcon::Default, None);
+                    c.text("Rename", r(pop.x + 12.0, pop.y, 58.0, ph), 12.0, true, Al::L, SUB);
+                    let box_r = r(pop.x + 70.0, pop.y + 8.0, (pop.w - 82.0).max(80.0), 26.0);
+                    let _ = self.hit_ex(box_r, Action::RenameTitle(active_path), CursorIcon::Text, None);
+                    self.draw_inline_rename_box(c, box_r, None);
+                }
+            }
+        }
         self.draw_menu(c);
 
         // Export progress bar overlay (with percentage, speed/ETA, and animated bar)
@@ -3460,9 +3497,9 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, vw, vh, vfps, hw, codec_name, dur, pos, playing, speed, loop_sel, muted, vol, parts_present, part_gains, part_names, part_codecs, track_count) = (
+        let (path, vw, vh, vfps, hw, codec_name, dur, pos, playing, speed, loop_mode, muted, vol, parts_present, part_gains, part_names, part_codecs, track_count) = (
             pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.codec_name.clone(),
-            pl.duration.max(0.1), pl.pos, pl.playing, pl.speed, pl.loop_selection, pl.muted, pl.volume,
+            pl.duration.max(0.1), pl.pos, pl.playing, pl.speed, pl.loop_mode, pl.muted, pl.volume,
             pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.part_codecs.clone(), pl.track_count,
         );
         let fs = self.fullscreen;
@@ -3559,9 +3596,13 @@ impl UiState {
         let sp_lbl = if speed < 0.0 { format!("-{}", editor_page::speed_label(-speed)) } else { editor_page::speed_label(speed) };
         rx -= 48.0;
         self.btn_tip(c, r(rx, cy, 42.0, 34.0), &sp_lbl, None, (speed - 1.0).abs() > 0.01, false, Action::CycleSpeed, Some("Playback speed\t[ / ]"));
-        // Loop toggle
+        // Loop / Play-once toggle
         rx -= 38.0;
-        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::REPEAT), loop_sel, false, Action::ToggleLoopSelection, Some("Loop playback\tB"));
+        let (v_loop_icon, v_loop_active, v_loop_tip) = match loop_mode {
+            media::LoopMode::LoopSelection => (icons::REPEAT, true, "Looping clip · click for play once\tB"),
+            media::LoopMode::PlayOnce | media::LoopMode::FullVideo => (icons::REPEAT_ONCE, false, "Play once & pause · click to loop\tB"),
+        };
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(v_loop_icon), v_loop_active, false, Action::ToggleLoopSelection, Some(v_loop_tip));
         // Audio tracks mixer
         if track_count >= 1 {
             let tlbl = if track_count >= 2 { format!("Tracks ({track_count})") } else { "Tracks".into() };
@@ -3829,6 +3870,38 @@ impl UiState {
         }
     }
 
+    pub(super) fn draw_inline_rename_box(&mut self, c: &mut Canvas, box_r: R, outer_clip: Option<R>) {
+        let text_r = r(box_r.x + 6.0, box_r.y + (box_r.h - 20.0) * 0.5, (box_r.w - 12.0).max(1.0), 20.0);
+        let ren_draw = self.renaming.as_mut().map(|ren| {
+            ren.text_rect = text_r;
+            (ren.text.clone(), ren.selection(), ren.cursor, ren.scroll_x)
+        });
+        if let Some((rtxt, (s0, s1), cur, scroll_x)) = ren_draw {
+            c.fill(box_r, 6.0, WELL);
+            c.ring(box_r.grow(-0.5), 5.5, wa(0.55), 1.0);
+            let inner = r(box_r.x + 2.0, box_r.y + 1.0, (box_r.w - 4.0).max(1.0), (box_r.h - 2.0).max(1.0));
+            let clip_r = match outer_clip {
+                Some(oc) => inner.intersect(oc),
+                None => inner,
+            };
+            if clip_r.w > 1.0 && clip_r.h > 1.0 {
+                c.set_clip(Some(clip_r));
+                if s0 != s1 {
+                    let x0 = text_r.x - scroll_x + c.text_x(&rtxt, s0, RENAME_FONT_SIZE, true);
+                    let x1 = text_r.x - scroll_x + c.text_x(&rtxt, s1, RENAME_FONT_SIZE, true);
+                    c.fill(r(x0 - 1.0, box_r.y + 3.0, (x1 - x0 + 2.0).max(2.0), box_r.h - 6.0), 3.0, C(0x3d6fb5, 0.80));
+                }
+                let total_w = c.text_x(&rtxt, rtxt.len(), RENAME_FONT_SIZE, true);
+                c.text(&rtxt, r(text_r.x - scroll_x, text_r.y, total_w + 16.0, text_r.h), RENAME_FONT_SIZE, true, Al::L, WHITE);
+                if s0 == s1 {
+                    let cx_caret = text_r.x - scroll_x + c.text_x(&rtxt, cur, RENAME_FONT_SIZE, true);
+                    c.fill(r(cx_caret, box_r.y + 4.0, 1.5, box_r.h - 8.0), 0.5, WHITE);
+                }
+                c.set_clip(outer_clip);
+            }
+        }
+    }
+
     fn commit_rename(&mut self) -> Option<(PathBuf, PathBuf)> {
         let ren = self.renaming.take()?;
         let clean = settings::file_name(&ren.text);
@@ -3845,6 +3918,19 @@ impl UiState {
             return None;
         }
         if std::fs::rename(&ren.path, &dst).is_ok() {
+            if let Some(ref mut pl) = self.player {
+                if pl.path == ren.path {
+                    pl.path = dst.clone();
+                }
+            }
+            if self.strip_for.as_deref() == Some(ren.path.as_path()) {
+                self.strip_for = Some(dst.clone());
+            }
+            for job in &mut self.cut_pending {
+                if job.src == ren.path {
+                    job.src = dst.clone();
+                }
+            }
             if self.favorites.remove(&ren.path) {
                 self.favorites.insert(dst.clone());
                 self.save_favorites();
@@ -3865,7 +3951,11 @@ impl UiState {
                 self.thumbs.insert(dst.clone(), th);
             }
             self.rescan();
-            self.notify("Clip renamed", false);
+            if matches!(self.page, Page::Viewer | Page::Editor) {
+                self.show_osd(format!("Renamed · {clean}"));
+            } else {
+                self.notify("Clip renamed", false);
+            }
             Some((ren.path, dst))
         } else {
             None
@@ -3966,7 +4056,7 @@ impl UiState {
                         frac * dur
                     };
                     if let Some(ref mut pl) = self.player {
-                        pl.scrub(t);
+                        pl.scrub_ex(t, fine);
                     }
                     if self.page == Page::Editor {
                         self.editor_ensure_visible(t, dur);
@@ -3987,7 +4077,7 @@ impl UiState {
                     self.trim_a = new_a;
                     if let Some(ref mut pl) = self.player {
                         pl.loop_a = new_a;
-                        pl.scrub(new_a);
+                        pl.scrub_ex(new_a, fine);
                     }
                     self.editor_ensure_visible(new_a, dur);
                 }
@@ -4006,7 +4096,7 @@ impl UiState {
                     self.trim_b = new_b;
                     if let Some(ref mut pl) = self.player {
                         pl.loop_b = new_b;
-                        pl.scrub(new_b);
+                        pl.scrub_ex(new_b, fine);
                     }
                     self.editor_ensure_visible(new_b, dur);
                 }
@@ -4023,7 +4113,7 @@ impl UiState {
                     if let Some(ref mut pl) = self.player {
                         pl.loop_a = new_a;
                         pl.loop_b = new_b;
-                        pl.scrub(new_a);
+                        pl.scrub_ex(new_a, fine);
                     }
                     self.editor_ensure_visible(new_a, dur);
                 }
@@ -4440,6 +4530,11 @@ impl UiState {
                 }
                 (true, "s") if shift && self.page == Page::Editor => self.execute(Action::CutSaveAndNext, canvas),
                 (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
+                (true, "r") if matches!(self.page, Page::Editor | Page::Viewer) => {
+                    if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
+                        self.execute(Action::RenameClip(p), canvas);
+                    }
+                }
                 (false, "e") if self.page == Page::Viewer => {
                     if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
                         self.execute(Action::EditClip(p), canvas);
@@ -5090,6 +5185,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                     || self.state.player_stats_open
                     || self.state.mixer_open
                     || self.state.editor_shortcuts_open
+                    || self.state.renaming.is_some()
                     || (self.state.daemon_state == 2 && self.state.film_ms > 0);
                 let ui_needed = full_ui || self.bar_only_dirty;
                 self.dirty = false;
@@ -5190,7 +5286,7 @@ impl ApplicationHandler<UiWake> for UiApp {
         let mut video_seeking = false;
         if let Some(ref mut pl) = self.state.player {
             video_playing = pl.playing;
-            video_seeking = pl.is_seeking();
+            video_seeking = pl.is_seeking() || pl.has_pending_scrub();
             let (pos_changed, frame_changed) = pl.tick_detail();
             if frame_changed {
                 self.video_dirty = true;
@@ -5238,12 +5334,12 @@ impl ApplicationHandler<UiWake> for UiApp {
         if want_redraw && self.last_redraw.elapsed() >= Duration::from_micros(min_gap_us) {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
-        let wait_ms = if video_playing {
+        let wait_ms = if video_seeking {
+            2
+        } else if video_playing {
             // libmpv wakes the event loop reactively on every new video frame via EventLoopProxy;
             // keep a lightweight timer solely for smooth playhead timecode & stats updates.
             16
-        } else if video_seeking {
-            4
         } else if want_redraw || self.state.mo.busy || self.state.dragging.is_some() {
             8
         } else {
@@ -6478,6 +6574,109 @@ mod tests {
         st.draw(&mut c);
         st.compress_jobs.clear();
         st.draw(&mut c);
+
+        st.close_player();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_ctrl_r_rename_play_once_and_coalesced_scrub() {
+        let dir = std::env::temp_dir().join(format!("quantize-ed-r-loop-scrub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Original Clip.mp4");
+        make_test_mp4(&clip, 4, 30);
+
+        let mut canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.resize(1280, 773, 1.0);
+        st.settings = Settings { unread: true, folder: dir.clone(), ..Default::default() };
+        st.rescan();
+        st.open_clip(clip.clone(), true);
+        st.trim_a = 0.6;
+        st.trim_b = 2.2;
+        st.compress_selected.insert(clip.clone());
+
+        // 1. Ctrl+R inline rename in Editor (sidebar mode + top-bar fallback mode) keeps trim handles & player live!
+        st.execute(Action::RenameClip(clip.clone()), &canvas);
+        assert_eq!(st.renaming.as_ref().map(|r| r.selected_text()), Some("Original Clip"));
+        st.settings.sidebar = true;
+        st.draw(&mut canvas);
+        assert!(st.topbar_drew_rename, "sidebar mode should render inline rename in top bar");
+        st.settings.sidebar = false;
+        st.draw(&mut canvas);
+        assert!(!st.topbar_drew_rename, "top-bar tabs mode should use floating rename overlay");
+        st.settings.sidebar = true;
+
+        assert!(st.rename_key(&WKey::Character("Sick".into()), &canvas));
+        assert!(st.rename_key(&WKey::Named(NamedKey::Space), &canvas));
+        assert!(st.rename_key(&WKey::Character("Clutch".into()), &canvas));
+        assert!(st.rename_key(&WKey::Named(NamedKey::Enter), &canvas));
+
+        let renamed = dir.join("Sick Clutch.mp4");
+        assert!(renamed.exists() && !clip.exists(), "file should be renamed on disk");
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(renamed.as_path()));
+        assert_eq!(st.strip_for.as_deref(), Some(renamed.as_path()));
+        assert!(st.compress_selected.contains(&renamed) && !st.compress_selected.contains(&clip));
+        assert!((st.trim_a - 0.6).abs() < 0.001 && (st.trim_b - 2.2).abs() < 0.001, "trim handles must survive rename");
+
+        // 2. 3-mode loop button cycle in Editor: LoopSelection -> PlayOnce -> FullVideo -> LoopSelection
+        assert_eq!(st.player.as_ref().unwrap().loop_mode, media::LoopMode::LoopSelection);
+        st.execute(Action::ToggleLoopSelection, &canvas);
+        assert_eq!(st.player.as_ref().unwrap().loop_mode, media::LoopMode::PlayOnce);
+        assert!(!st.player.as_ref().unwrap().loop_selection);
+        st.execute(Action::ToggleLoopSelection, &canvas);
+        assert_eq!(st.player.as_ref().unwrap().loop_mode, media::LoopMode::FullVideo);
+        st.execute(Action::ToggleLoopSelection, &canvas);
+        assert_eq!(st.player.as_ref().unwrap().loop_mode, media::LoopMode::LoopSelection);
+
+        // Live PlayOnce test: plays through [0.2, 0.75] once, then automatically pauses at 0.75!
+        {
+            let pl = st.player.as_mut().unwrap();
+            pl.loop_a = 0.2;
+            pl.loop_b = 0.75;
+            pl.set_loop_mode(media::LoopMode::PlayOnce);
+            pl.seek(0.45);
+            wait_seek_land(pl, 1500);
+            pl.set_playing(true);
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while pl.playing && Instant::now() < deadline {
+                pl.tick_detail();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!pl.playing, "PlayOnce mode must automatically pause after reaching trim_b");
+            assert!((pl.pos - 0.75).abs() < 0.15, "PlayOnce paused at unexpected pos {:.3}s", pl.pos);
+
+            // Pressing Play while paused at trim_b restarts cleanly from loop_a!
+            pl.set_playing(true);
+            assert!(pl.playing && (pl.pos - 0.2).abs() < 0.05, "resuming from end of PlayOnce must restart at loop_a");
+            pl.set_playing(false);
+        }
+
+        // Viewer toggles LoopSelection <-> PlayOnce cleanly
+        st.page = Page::Viewer;
+        st.player.as_mut().unwrap().set_loop_mode(media::LoopMode::LoopSelection);
+        st.execute(Action::ToggleLoopSelection, &canvas);
+        assert_eq!(st.player.as_ref().unwrap().loop_mode, media::LoopMode::PlayOnce);
+        st.execute(Action::ToggleLoopSelection, &canvas);
+        assert_eq!(st.player.as_ref().unwrap().loop_mode, media::LoopMode::LoopSelection);
+
+        // 3. Rapid coalesced scrubbing: 25 back-to-back scrub calls settle cleanly & accurately to final target!
+        {
+            let pl = st.player.as_mut().unwrap();
+            pl.set_playing(false);
+            for i in 0..25 {
+                let t = 0.2 + (i as f64 / 24.0) * 3.1; // sweeps 0.2s -> 3.3s rapidly
+                pl.scrub(t);
+            }
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while (pl.is_seeking() || pl.has_pending_scrub()) && Instant::now() < deadline {
+                pl.tick_detail();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let landed = pl.cur_frame_pts();
+            assert!((landed - 3.3).abs() <= 0.10, "coalesced rapid scrub landed at {landed:.3}s instead of ~3.30s");
+        }
 
         st.close_player();
         let _ = std::fs::remove_dir_all(&dir);

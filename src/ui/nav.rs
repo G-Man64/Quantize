@@ -178,6 +178,7 @@ impl UiState {
             let mut end_x = x + tw;
             if matches!(self.page, Page::Viewer | Page::Editor) {
                 if let Some((pos_txt, clip_name, is_cut)) = self.active_clip_header_info() {
+                    let active_path = self.player.as_ref().map(|p| p.path.clone());
                     let max_ctx_w = (main.right() - 340.0 - (end_x + 12.0)).max(0.0);
                     if max_ctx_w > 90.0 {
                         let mut cx = end_x + 12.0;
@@ -194,9 +195,33 @@ impl UiState {
                             cx += 42.0;
                         }
                         let rem = (end_x + 12.0 + max_ctx_w - cx).max(0.0);
-                        if rem > 40.0 {
-                            c.text(&clip_name, r(cx, y, rem, CTL), 13.0, false, Al::L, SUB);
-                            end_x = cx + c.measure(&clip_name, 13.0, false).min(rem);
+                        if rem > 60.0 {
+                            let is_renaming_active = active_path
+                                .as_ref()
+                                .is_some_and(|ap| self.renaming.as_ref().is_some_and(|ren| &ren.path == ap));
+                            if is_renaming_active {
+                                let box_w = rem.min(340.0);
+                                let ren_r = r(cx, y + 3.0, box_w, 26.0);
+                                if let Some(ap) = active_path {
+                                    let _ = self.hit_ex(ren_r, Action::RenameTitle(ap), CursorIcon::Text, None);
+                                }
+                                self.draw_inline_rename_box(c, ren_r, None);
+                                self.topbar_drew_rename = true;
+                                end_x = cx + box_w;
+                            } else {
+                                let name_w = (c.measure(&clip_name, 13.0, false) + 12.0).min(rem);
+                                let title_r = r(cx, y + 4.0, name_w, 24.0);
+                                let thov = if let Some(ap) = active_path {
+                                    self.hit_ex(title_r, Action::RenameTitle(ap), CursorIcon::Text, Some("Click or Ctrl+R to rename clip"))
+                                } else {
+                                    false
+                                };
+                                if thov {
+                                    c.fill(title_r, 6.0, wa(0.08));
+                                }
+                                c.text(&clip_name, r(cx + 4.0, y, (name_w - 8.0).max(12.0), CTL), 13.0, false, Al::L, if thov { WHITE } else { SUB });
+                                end_x = cx + name_w;
+                            }
                         } else {
                             end_x = cx;
                         }

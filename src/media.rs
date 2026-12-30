@@ -6,7 +6,7 @@
 
 use crate::gfx::Img;
 #[allow(unused_imports)]
-pub use crate::player::{Player, PlayerStats};
+pub use crate::player::{LoopMode, Player, PlayerStats};
 use std::ffi::CString;
 use std::io::Write;
 use std::os::raw::{c_char, c_int, c_void};

@@ -209,7 +209,7 @@ impl UiState {
             self.page = Page::Library;
             return;
         };
-        let (path, vw, vh, vfps, hw, dur, pos, playing, speed, muted, vol, gain, loop_sel, parts_present, part_gains, part_names, part_codecs, track_count) = (
+        let (path, vw, vh, vfps, hw, dur, pos, playing, speed, muted, vol, gain, loop_mode, parts_present, part_gains, part_names, part_codecs, track_count) = (
             pl.path.clone(),
             pl.w,
             pl.h,
@@ -222,7 +222,7 @@ impl UiState {
             pl.muted,
             pl.volume,
             pl.gain,
-            pl.loop_selection,
+            pl.loop_mode,
             pl.parts_present,
             pl.part_gains,
             pl.part_names.clone(),
@@ -404,15 +404,20 @@ impl UiState {
         r1x -= 34.0;
         self.btn_tip(c, r(r1x, r1y, 30.0, CTL), "", Some(icons::ZOOM_OUT), false, false, Action::ZoomTimeline(1.0 / 1.5), Some("Zoom out timeline\t-"));
         r1x -= 40.0;
+        let (loop_icon, loop_active, loop_tip) = match loop_mode {
+            media::LoopMode::LoopSelection => (icons::REPEAT, true, "Looping clip selection · click for play once\tB"),
+            media::LoopMode::PlayOnce => (icons::REPEAT_ONCE, true, "Play selection once & pause · click for full video\tB"),
+            media::LoopMode::FullVideo => (icons::REPEAT, false, "Playing full video · click to loop selection\tB"),
+        };
         self.btn_tip(
             c,
             r(r1x, r1y, 32.0, CTL),
             "",
-            Some(icons::REPEAT),
-            loop_sel,
+            Some(loop_icon),
+            loop_active,
             false,
             Action::ToggleLoopSelection,
-            Some(if loop_sel { "Looping clip selection\tB" } else { "Playing full video\tB" }),
+            Some(loop_tip),
         );
         let sp_lbl = if speed < 0.0 { format!("-{}", speed_label(-speed)) } else { speed_label(speed) };
         r1x -= 48.0;
@@ -943,7 +948,8 @@ impl UiState {
             ("P", "Preview from clip start"),
             ("Home / End", "Jump to clip start / end"),
             ("R", "Reset trim handles"),
-            ("B", "Toggle loop inside selection"),
+            ("Ctrl + R", "Rename active clip"),
+            ("B", "Cycle loop / play once & pause / full"),
             ("+ / - / Wheel", "Zoom timeline in / out (\\ to reset)"),
             ("Shift + Drag", "Precision fine-drag trim handle"),
             ("Ctrl + Z / Shift+Z", "Undo / redo trim edit"),

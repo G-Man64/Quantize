@@ -15,6 +15,7 @@ pub const CHEVRONS_RIGHT: &str = "M7 7l5 5l-5 5 M13 7l5 5l-5 5";
 pub const TRIM_START: &str = "M5 5v14 M9 12h10 M15 8l4 4l-4 4";
 pub const TRIM_END: &str = "M19 5v14 M5 12h10 M11 8l4 4l-4 4";
 pub const REPEAT: &str = "M4 12v-3a3 3 0 0 1 3 -3h13 M17 3l3 3l-3 3 M20 12v3a3 3 0 0 1 -3 3h-13 M7 21l-3 -3l3 -3";
+pub const REPEAT_ONCE: &str = "M4 12v-3a3 3 0 0 1 3 -3h13 M17 3l3 3l-3 3 M20 12v3a3 3 0 0 1 -3 3h-13 M7 21l-3 -3l3 -3 M11 11l1 -1v4";
 pub const ZOOM_IN: &str = "M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0 M7 10l6 0 M10 7l0 6 M21 21l-6 -6";
 pub const ZOOM_OUT: &str = "M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0 M7 10l6 0 M21 21l-6 -6";
 pub const BELL: &str = "M10 5a2 2 0 1 1 4 0a7 7 0 0 1 4 6v3a4 4 0 0 0 2 3h-16a4 4 0 0 0 2 -3v-3a7 7 0 0 1 4 -6 M9 17v1a3 3 0 0 0 6 0v-1";

@@ -298,13 +298,18 @@ OcMpv *oc_mpv_open(
     mpv_set_option_string(m->mpv, "dither-depth", "auto");
     mpv_set_option_string(m->mpv, "tone-mapping", "bt.2446a");
 
-    /* Frame-accurate seeking, seamless looping, generous local RAM cache for instant scrubbing */
+    /* Frame-accurate seeking, seamless looping, generous RAM-backed cache for instant scrubbing */
     mpv_set_option_string(m->mpv, "hr-seek", "yes");
-    mpv_set_option_string(m->mpv, "hr-seek-framedrop", "no");
+    mpv_set_option_string(m->mpv, "hr-seek-framedrop", "yes");
     mpv_set_option_string(m->mpv, "keep-open", "yes");
     mpv_set_option_string(m->mpv, "loop-file", "inf");
-    mpv_set_option_string(m->mpv, "demuxer-max-bytes", "128MiB");
-    mpv_set_option_string(m->mpv, "demuxer-max-back-bytes", "64MiB");
+    mpv_set_option_string(m->mpv, "cache", "yes");
+    mpv_set_option_string(m->mpv, "demuxer-seekable-cache", "yes");
+    mpv_set_option_string(m->mpv, "demuxer-max-bytes", "256MiB");
+    mpv_set_option_string(m->mpv, "demuxer-max-back-bytes", "128MiB");
+    mpv_set_option_string(m->mpv, "demuxer-readahead-secs", "30");
+    mpv_set_option_string(m->mpv, "hwdec-extra-frames", "8");
+    mpv_set_option_string(m->mpv, "vd-lavc-threads", "0");
 
     double vol = initial_vol_0_100;
     if (vol < 0.0) vol = 0.0;
@@ -380,17 +385,22 @@ int oc_mpv_poll(OcMpv *m) {
                 atomic_store_explicit(&m->frame_dirty, 1, memory_order_release);
                 flags |= 3;
                 break;
-            case MPV_EVENT_PLAYBACK_RESTART:
+            case MPV_EVENT_PLAYBACK_RESTART: {
                 m->seek_wait_restart = 0;
-                refresh_video_and_audio_props(m);
+                double live_pos = 0.0;
+                if (mpv_get_property(m->mpv, "time-pos", MPV_FORMAT_DOUBLE, &live_pos) == 0 && isfinite(live_pos) && live_pos >= 0.0) {
+                    m->time_pos = live_pos;
+                }
                 atomic_store_explicit(&m->frame_dirty, 1, memory_order_release);
-                flags |= 2;
+                flags |= 1;
                 break;
+            }
             case MPV_EVENT_COMMAND_REPLY:
                 if (ev->reply_userdata >= 1000) {
                     uint64_t seq = ev->reply_userdata - 1000;
                     if (seq > m->seek_done_seq) m->seek_done_seq = seq;
                     if (ev->error < 0) m->seek_wait_restart = 0;
+                    flags |= 1;
                 }
                 break;
             case MPV_EVENT_VIDEO_RECONFIG:
@@ -424,19 +434,19 @@ int oc_mpv_poll(OcMpv *m) {
                     case 3: /* pause */
                         if (p->format == MPV_FORMAT_FLAG) {
                             m->paused = (*(int *)p->data) ? 1 : 0;
-                            flags |= 2;
+                            flags |= 1;
                         }
                         break;
                     case 4: /* seeking */
                         if (p->format == MPV_FORMAT_FLAG) {
                             m->seeking = (*(int *)p->data) ? 1 : 0;
-                            flags |= 2;
+                            flags |= 1;
                         }
                         break;
                     case 5: /* eof-reached */
                         if (p->format == MPV_FORMAT_FLAG) {
                             m->eof = (*(int *)p->data) ? 1 : 0;
-                            flags |= 2;
+                            flags |= 1;
                         }
                         break;
                     case 6: /* hwdec-current */
@@ -615,28 +625,16 @@ int oc_mpv_screenshot(OcMpv *m, const char *dst_path) {
 }
 
 double oc_mpv_time_pos(OcMpv *m) {
-    if (!m) return 0.0;
-    double v = m->time_pos;
-    if (m->mpv) {
-        double live = 0.0;
-        if (mpv_get_property(m->mpv, "time-pos", MPV_FORMAT_DOUBLE, &live) == 0 && isfinite(live) && live >= 0.0) {
-            m->time_pos = live;
-            return live;
-        }
-    }
-    return v;
+    return m ? m->time_pos : 0.0;
 }
 
 int oc_mpv_is_seeking(OcMpv *m) {
     if (!m) return 0;
-    if (m->seek_done_seq < m->seek_seq || m->seek_wait_restart) return 1;
-    if (m->mpv) {
-        int s = 0;
-        if (mpv_get_property(m->mpv, "seeking", MPV_FORMAT_FLAG, &s) == 0) {
-            m->seeking = s ? 1 : 0;
-        }
-    }
-    return m->seeking;
+    return (m->seek_done_seq < m->seek_seq || m->seek_wait_restart || m->seeking) ? 1 : 0;
+}
+
+int oc_mpv_eof(OcMpv *m) {
+    return m ? m->eof : 0;
 }
 
 int oc_mpv_is_file_loaded(OcMpv *m) {

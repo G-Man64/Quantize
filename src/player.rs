@@ -111,6 +111,7 @@ extern "C" {
     fn oc_mpv_screenshot(m: *mut OcMpvOpaque, dst_path: *const c_char) -> c_int;
     fn oc_mpv_time_pos(m: *mut OcMpvOpaque) -> f64;
     fn oc_mpv_is_seeking(m: *mut OcMpvOpaque) -> c_int;
+    fn oc_mpv_eof(m: *mut OcMpvOpaque) -> c_int;
     fn oc_mpv_is_file_loaded(m: *mut OcMpvOpaque) -> c_int;
     fn oc_mpv_get_stats(m: *mut OcMpvOpaque, out: *mut OcMpvStatsRaw);
     fn oc_mpv_close(m: *mut OcMpvOpaque, gl: *mut OcGlOpaque);
@@ -158,6 +159,17 @@ struct OverlapJob {
     result: Mutex<Option<OverlapInfo>>,
 }
 
+/// How playback behaves when reaching the end of the clip / trim selection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoopMode {
+    /// Loop continuously inside `[loop_a, loop_b]` (or the whole clip when untrimmed).
+    LoopSelection,
+    /// Play through `[loop_a, loop_b]` (or the whole clip) once, then pause cleanly at the end.
+    PlayOnce,
+    /// Play through the full video continuously without stopping at `loop_b` (Editor context check).
+    FullVideo,
+}
+
 /// Live Clip Player powered by native `libmpv` (GPU zero-copy video + PipeWire float32 audio).
 pub struct Player {
     pub path: PathBuf,
@@ -184,6 +196,7 @@ pub struct Player {
     pub track_count: usize,
     pub stems: crate::stems::Stems,
     pub loop_selection: bool,
+    pub loop_mode: LoopMode,
     pub loop_a: f64,
     pub loop_b: f64,
     pub frame: Option<Img>,
@@ -210,10 +223,14 @@ pub struct Player {
     /// Fast background overlap detector for master/sub-track layouts.
     overlap_job: Option<Arc<OverlapJob>>,
     overlap_applied: bool,
-    /// Clock / reverse shuttle / headless fallback tracking.
+    /// Clock / reverse shuttle / coalesced scrub scheduler / headless fallback tracking.
     last_tick: Instant,
     last_rev_seek: Instant,
     last_rgba_pos: f64,
+    scrub_pending: Option<(f64, bool)>,
+    scrub_settle_exact: Option<(f64, Instant)>,
+    last_scrub_dispatch_t: f64,
+    last_scrub_at: Instant,
     /// Dedicated background hover-scrub preview thumbnail decoder (isolated from main playback).
     thumb_scrub: *mut OcThumbScrubOpaque,
     last_hover_req: Option<f64>,
@@ -468,6 +485,7 @@ impl Player {
             track_count,
             stems: crate::stems::Stems::default(),
             loop_selection: true,
+            loop_mode: LoopMode::LoopSelection,
             loop_a: 0.0,
             loop_b: dur,
             frame: None,
@@ -488,6 +506,10 @@ impl Player {
             last_tick: Instant::now(),
             last_rev_seek: Instant::now(),
             last_rgba_pos: -1.0,
+            scrub_pending: None,
+            scrub_settle_exact: None,
+            last_scrub_dispatch_t: -999.0,
+            last_scrub_at: Instant::now() - Duration::from_secs(10),
             thumb_scrub: std::ptr::null_mut(),
             last_hover_req: None,
             fallback_cs,
@@ -517,6 +539,10 @@ impl Player {
             need_seek = true;
         }
         self.playing = p;
+        if p {
+            self.scrub_pending = None;
+            self.scrub_settle_exact = None;
+        }
         if !p && self.speed < 0.0 {
             self.speed = 1.0;
             unsafe { oc_mpv_set_speed(self.mpv, 1.0) };
@@ -637,15 +663,21 @@ impl Player {
     }
 
     pub fn set_loop_selection(&mut self, on: bool) {
-        self.loop_selection = on;
+        self.set_loop_mode(if on { LoopMode::LoopSelection } else { LoopMode::FullVideo });
+    }
+
+    pub fn set_loop_mode(&mut self, mode: LoopMode) {
+        self.loop_mode = mode;
+        self.loop_selection = mode == LoopMode::LoopSelection;
         self.sync_loop();
     }
 
     pub fn effective_loop(&self) -> (f64, f64) {
-        if self.loop_selection {
-            (self.loop_a.clamp(0.0, self.duration), self.loop_b.clamp(0.0, self.duration))
-        } else {
-            (0.0, self.duration)
+        match self.loop_mode {
+            LoopMode::LoopSelection | LoopMode::PlayOnce => {
+                (self.loop_a.clamp(0.0, self.duration), self.loop_b.clamp(0.0, self.duration))
+            }
+            LoopMode::FullVideo => (0.0, self.duration),
         }
     }
 
@@ -681,20 +713,33 @@ impl Player {
             return;
         }
         let (eff_a, eff_b) = self.effective_loop();
-        unsafe { oc_mpv_set_loop(self.mpv, self.loop_selection as c_int, eff_a, eff_b, self.duration) };
+        let enable_loop = self.loop_mode == LoopMode::LoopSelection;
+        unsafe { oc_mpv_set_loop(self.mpv, enable_loop as c_int, eff_a, eff_b, self.duration) };
     }
 
     /// Exact frame seek (click on seek bar, release trim handle, jump, or mark in/out).
     pub fn seek(&mut self, t: f64) {
         let clamped = t.clamp(0.0, (self.duration - 0.002).max(0.0));
         self.pos = clamped;
+        self.scrub_pending = None;
+        self.scrub_settle_exact = None;
+        self.last_scrub_dispatch_t = clamped;
         self.last_tick = Instant::now();
         unsafe { oc_mpv_seek(self.mpv, clamped, 1) };
     }
 
-    /// Exact-frame interactive scrub while dragging seek bar or trim handles.
+    /// Interactive scrub while dragging seek bar or trim handles.
+    /// Uses single-slot latest-wins coalescing + adaptive keyframe jump with automatic exact-frame settle
+    /// so scrubbing stays 60–120 fps responsive with 100% native video quality and zero command backlog.
     pub fn scrub(&mut self, t: f64) {
-        self.playing = false;
+        self.scrub_ex(t, false);
+    }
+
+    pub fn scrub_ex(&mut self, t: f64, fine: bool) {
+        if self.playing {
+            self.playing = false;
+            unsafe { oc_mpv_set_playing(self.mpv, 0) };
+        }
         if self.speed < 0.0 {
             self.speed = 1.0;
             unsafe { oc_mpv_set_speed(self.mpv, 1.0) };
@@ -702,10 +747,37 @@ impl Player {
         let clamped = t.clamp(0.0, (self.duration - 0.002).max(0.0));
         self.pos = clamped;
         self.last_tick = Instant::now();
-        unsafe {
-            oc_mpv_set_playing(self.mpv, 0);
-            oc_mpv_seek(self.mpv, clamped, 1);
+
+        let now = Instant::now();
+        let rapid = now.duration_since(self.last_scrub_at) < Duration::from_millis(90);
+        self.last_scrub_at = now;
+
+        if self.is_seeking() {
+            // Single-slot coalescing: keep only the freshest mouse target while GPU finishes current seek.
+            self.scrub_pending = Some((clamped, fine));
+            if self.scrub_settle_exact.is_some() {
+                self.scrub_settle_exact = Some((clamped, now));
+            }
+            return;
         }
+
+        let jump = (clamped - self.last_scrub_dispatch_t).abs();
+        let use_keyframe = !fine && rapid && jump >= 0.40;
+        self.dispatch_scrub_seek(clamped, !use_keyframe);
+    }
+
+    fn dispatch_scrub_seek(&mut self, target: f64, exact: bool) {
+        self.last_scrub_dispatch_t = target;
+        if exact {
+            self.scrub_settle_exact = None;
+        } else {
+            self.scrub_settle_exact = Some((target, Instant::now()));
+        }
+        unsafe { oc_mpv_seek(self.mpv, target, exact as c_int) };
+    }
+
+    pub fn has_pending_scrub(&self) -> bool {
+        self.scrub_pending.is_some() || self.scrub_settle_exact.is_some()
     }
 
     /// Step forward or backward by `delta` native video frames (pauses playback automatically).
@@ -884,6 +956,20 @@ impl Player {
                 }
             }
 
+            // Pump single-slot coalesced scrub queue or exact-frame settle once current seek completes
+            if !self.is_seeking() {
+                if let Some((target, fine)) = self.scrub_pending.take() {
+                    let jump = (target - self.last_scrub_dispatch_t).abs();
+                    let still_rapid = self.last_scrub_at.elapsed() < Duration::from_millis(90);
+                    let use_keyframe = !fine && still_rapid && jump >= 0.40;
+                    self.dispatch_scrub_seek(target, !use_keyframe);
+                } else if let Some((target, at)) = self.scrub_settle_exact {
+                    if at.elapsed() >= Duration::from_millis(55) {
+                        self.dispatch_scrub_seek(target, true);
+                    }
+                }
+            }
+
             if self.playing && self.speed < 0.0 {
                 // Reverse shuttle (J key): step smoothly backwards at ~30 Hz
                 self.pos = (self.pos + dt * self.speed).max(0.0);
@@ -896,11 +982,11 @@ impl Player {
                         oc_mpv_set_speed(self.mpv, 1.0);
                         oc_mpv_seek(self.mpv, 0.0, 1);
                     }
-                } else if self.last_rev_seek.elapsed() >= Duration::from_millis(32) {
+                } else if self.last_rev_seek.elapsed() >= Duration::from_millis(32) && !self.is_seeking() {
                     self.last_rev_seek = Instant::now();
                     unsafe { oc_mpv_seek(self.mpv, self.pos, 1) };
                 }
-            } else {
+            } else if !self.has_pending_scrub() && !self.is_seeking() {
                 let p = unsafe { oc_mpv_time_pos(self.mpv) };
                 if p.is_finite() && p >= 0.0 {
                     let clamped = p.clamp(0.0, self.duration);
@@ -908,6 +994,30 @@ impl Player {
                         self.pos = clamped;
                         pos_changed = true;
                     }
+                }
+            }
+
+            // Play-once mode: pause cleanly upon reaching the selection end (`loop_b`) or EOF
+            if self.loop_mode == LoopMode::PlayOnce && self.playing && self.speed > 0.0 {
+                let stop_at = self.loop_b.clamp(0.0, self.duration);
+                let at_eof = unsafe { oc_mpv_eof(self.mpv) != 0 };
+                let hit_end = (stop_at > 0.05 && self.pos >= stop_at - 0.015)
+                    || (at_eof && stop_at >= self.duration - 0.05);
+                if hit_end {
+                    self.playing = false;
+                    unsafe { oc_mpv_set_playing(self.mpv, 0) };
+                    if stop_at < self.duration - 0.03 {
+                        let frame_dt = 1.0 / self.fps.max(1.0);
+                        if self.pos > stop_at + frame_dt {
+                            self.seek(stop_at);
+                        } else {
+                            self.pos = stop_at;
+                        }
+                    } else {
+                        self.pos = stop_at;
+                    }
+                    pos_changed = true;
+                    frame_changed = true;
                 }
             }
 
