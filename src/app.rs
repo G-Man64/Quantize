@@ -830,6 +830,20 @@ fn start_ipc_server(tx: Sender<DaemonEvent>, quit: Arc<AtomicBool>) {
     });
 }
 
+/// Wait until no recorder holds the single-instance lock. False if one still does after `most`.
+pub fn wait_until_stopped(most: Duration) -> bool {
+    let Ok(f) = File::options().read(true).write(true).create(true).open(lock_path()) else { return true };
+    let t = Instant::now();
+    // Closing the file gives the lock back
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if t.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 /// Main daemon entry point (`quantize [--again] [--paused]`).
 pub fn run(again: bool, paused: bool) {
     // Single-instance check via flock
