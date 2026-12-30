@@ -16,7 +16,7 @@ A fast, lightweight game clipper and instant replay recorder for Linux, written 
 
 [Features](#features) | [Install](#install) | [How it works](#how-it-works) | [Command line](#command-line) | [Build from source](#build-from-source) | [Releases](https://github.com/G-Man64/Quantize/releases/latest)
 
-**Status:** v0.4.7. Built for Arch Linux and CachyOS with KDE Plasma 6 (Wayland, with X11 fallback). Supports NVIDIA, AMD, and Intel GPUs.
+**Status:** v0.4.8. Built for Arch Linux and CachyOS with KDE Plasma 6 (Wayland, with X11 fallback). Supports NVIDIA, AMD, and Intel GPUs.
 
 ## Features
 
@@ -36,12 +36,12 @@ Each [GitHub release](https://github.com/G-Man64/Quantize/releases/latest) inclu
 
 ### AppImage (recommended)
 
-Download `Quantize-0.4.7-x86_64.AppImage` from the [latest release](https://github.com/G-Man64/Quantize/releases/latest), make it executable, and run it:
+Download `Quantize-0.4.8-x86_64.AppImage` from the [latest release](https://github.com/G-Man64/Quantize/releases/latest), make it executable, and run it:
 
 ```sh
-chmod +x Quantize-0.4.7-x86_64.AppImage
-./Quantize-0.4.7-x86_64.AppImage         # Start background recorder and tray icon
-./Quantize-0.4.7-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
+chmod +x Quantize-0.4.8-x86_64.AppImage
+./Quantize-0.4.8-x86_64.AppImage         # Start background recorder and tray icon
+./Quantize-0.4.8-x86_64.AppImage --ui    # Open Library, Editor, Stats, and Settings
 ```
 
 - First launch automatically registers the application launcher entry (`~/.local/share/applications/quantize.desktop`) and icons (`~/.local/share/icons/hicolor/`) so Quantize appears in KDE Plasma / desktop app menus and taskbars with its icon (skipped in portable mode).
@@ -102,7 +102,7 @@ Quantize ships as a single binary that launches small helper processes only when
 ### Prerequisites (Arch / CachyOS)
 
 ```sh
-sudo pacman -S --needed rust cargo pkgconf shaderc ffmpeg pipewire libva libdrm vulkan-icd-loader systemd-libs libx11 libxext curl wl-clipboard kdialog
+sudo pacman -S --needed rust cargo pkgconf shaderc ffmpeg mpv pipewire libva libdrm vulkan-icd-loader systemd-libs libx11 libxext curl wl-clipboard kdialog
 ```
 
 ### Build and test
@@ -123,10 +123,10 @@ cargo test --release
 
 ```sh
 # Headless 10-second synthetic capture, continuous recording, and disk replay buffer benchmark (supports --codec h264|hevc|av1 --speed perf|balanced|quality)
-QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.4.7-x86_64.AppImage --test 10 --codec av1 --speed perf --film --disk --height 1080 --fps 60 --folder /tmp/quantize-bench
+QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.4.8-x86_64.AppImage --test 10 --codec av1 --speed perf --film --disk --height 1080 --fps 60 --folder /tmp/quantize-bench
 
 # Headless UI screenshot render (library, viewer, editor, stats, settings sections, and toast PNGs)
-./dist/Quantize-0.4.7-x86_64.AppImage --shots /tmp/quantize-shots /tmp/quantize-bench
+./dist/Quantize-0.4.8-x86_64.AppImage --shots /tmp/quantize-shots /tmp/quantize-bench
 ```
 
 ## License

@@ -1,6 +1,6 @@
 # Maintainer: Quantize
 pkgname=quantize
-pkgver=0.4.7
+pkgver=0.4.8
 pkgrel=1
 pkgdesc="Lightweight native Linux game clipping & replay buffer daemon + editor (KDE Plasma Wayland / PipeWire / NVENC & VA-API)"
 arch=('x86_64')
@@ -8,6 +8,7 @@ url="https://github.com/G-Man64/Quantize"
 license=('GPL-3.0-or-later')
 depends=(
   'ffmpeg'
+  'mpv'
   'pipewire'
   'systemd-libs'
   'vulkan-icd-loader'
