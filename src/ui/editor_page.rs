@@ -800,11 +800,11 @@ impl UiState {
         let next_lbl = "Save & next";
         let next_w = self.btn_w(c, next_lbl, true);
         rx -= next_w;
-        self.btn_tip(c, r(rx, r2y, next_w, CTL), next_lbl, Some(icons::SCISSORS), false, true, Action::CutSaveAndNext, Some("Save cut in background & open next clip\tCtrl+Enter"));
-        let save_lbl = if compact { "Save" } else { "Save new" };
+        self.btn_tip(c, r(rx, r2y, next_w, CTL), next_lbl, Some(icons::SCISSORS), false, true, Action::CutSaveAndNext, Some("Trim clip, trash original & open next clip\tCtrl+Enter"));
+        let save_lbl = if compact { "Save" } else { "Save cut" };
         let save_w = self.btn_w(c, save_lbl, false);
         rx -= save_w + 6.0;
-        self.btn_tip(c, r(rx, r2y, save_w, CTL), save_lbl, None, false, false, Action::CutSaveNew, Some("Save trimmed copy & stay here\tCtrl+S"));
+        self.btn_tip(c, r(rx, r2y, save_w, CTL), save_lbl, None, false, false, Action::CutSaveNew, Some("Trim clip, trash original & focus new clip\tCtrl+S"));
         let ow_w = if compact { 78.0 } else { 88.0 };
         rx -= ow_w + 6.0;
         self.btn_tip(c, r(rx, r2y, ow_w, CTL), "Overwrite", None, false, false, Action::CutOverwrite, Some("Replace original clip"));
@@ -959,8 +959,8 @@ impl UiState {
             ("Q", "Queue clip for Batch Compress"),
             ("Del", "Delete clip & autoplay next"),
             ("E", "Switch to Viewer at current frame"),
-            ("Ctrl + S", "Save trimmed copy (background)"),
-            ("Ctrl + Enter", "Save cut & open next clip"),
+            ("Ctrl + S", "Save cut, trash original & focus new clip"),
+            ("Ctrl + Enter", "Save cut, trash original & open next clip"),
         ];
         let pw = 372.0;
         let row_h = 22.0;

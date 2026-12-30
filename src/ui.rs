@@ -336,6 +336,7 @@ enum WorkerMsg {
         src: PathBuf,
         res: Result<PathBuf, String>,
         overwrite: bool,
+        focus_new: bool,
         auto_queue: bool,
     },
     BatchJobUpdate(usize, JobStatus),
@@ -363,6 +364,7 @@ struct CutJob {
     b: f64,
     how: Sound,
     overwrite: bool,
+    focus_new: bool,
     auto_queue: bool,
     game: Option<String>,
     cut_root: PathBuf,
@@ -1444,13 +1446,50 @@ impl UiState {
                     }
                     self.pump_cut_queue();
                 }
-                WorkerMsg::CutJobDone { src, res, overwrite, auto_queue } => {
+                WorkerMsg::CutJobDone { src, res, overwrite, focus_new, auto_queue } => {
                     self.cut_in_flight = None;
                     self.exporting = None;
-                    self.rescan();
-                    self.poke_watcher();
                     match res {
                         Ok(final_path) => {
+                            let viewing_src = self.player.as_ref().is_some_and(|p| p.path == src);
+                            let was_page = self.page;
+                            let want_focus = (focus_new || overwrite || viewing_src)
+                                && viewing_src
+                                && matches!(was_page, Page::Editor | Page::Viewer);
+                            let more_for_src = self.cut_pending.iter().any(|j| j.src == src);
+                            let should_trash_orig = !overwrite && final_path != src && src.exists() && !more_for_src;
+
+                            if want_focus && should_trash_orig {
+                                // Release open file handle before recycling the original
+                                self.close_player();
+                            }
+
+                            let mut trashed_orig = false;
+                            if should_trash_orig {
+                                let favs_had = if self.favorites.remove(&src) {
+                                    self.favorites.insert(final_path.clone());
+                                    self.save_favorites();
+                                    vec![src.clone()]
+                                } else {
+                                    vec![]
+                                };
+                                self.selected.remove(&src);
+                                if self.renaming.as_ref().is_some_and(|r| r.path == src) {
+                                    self.renaming = None;
+                                }
+                                let (moved, trashed) = media::recycle(&[src.clone()], false);
+                                let pairs: Vec<(PathBuf, PathBuf)> = moved.into_iter().zip(trashed).collect();
+                                if !pairs.is_empty() {
+                                    trashed_orig = true;
+                                    self.undo = Some(UndoEntry {
+                                        pairs,
+                                        favs: favs_had,
+                                        page: was_page,
+                                        clip: Some(src.clone()),
+                                    });
+                                }
+                            }
+
                             let was_queued = self.compress_selected.remove(&src);
                             let queued_now = if overwrite {
                                 if was_queued || auto_queue {
@@ -1459,21 +1498,32 @@ impl UiState {
                                 } else {
                                     false
                                 }
-                            } else if auto_queue {
+                            } else if auto_queue || was_queued {
                                 self.compress_selected.insert(final_path.clone());
                                 true
                             } else {
                                 false
                             };
-                            if overwrite && self.player.as_ref().is_some_and(|p| p.path == src) {
-                                self.open_clip(final_path.clone(), self.page == Page::Editor);
+
+                            self.rescan();
+                            self.poke_watcher();
+
+                            if want_focus && final_path.exists() {
+                                self.open_clip(final_path.clone(), was_page == Page::Editor);
                             }
+
                             if self.cut_pending.is_empty() {
                                 let msg = if overwrite {
                                     if queued_now {
                                         format!("Clip overwritten · queued for Compress ({})", self.compress_selected.len())
                                     } else {
                                         "Clip overwritten".into()
+                                    }
+                                } else if trashed_orig {
+                                    if queued_now {
+                                        format!("Trimmed & original trashed · queued ({})", self.compress_selected.len())
+                                    } else {
+                                        "Trimmed · original moved to Trash (Ctrl+Z to undo)".into()
                                     }
                                 } else if queued_now {
                                     format!("Cut saved & queued for Compress ({})", self.compress_selected.len())
@@ -1484,6 +1534,8 @@ impl UiState {
                             }
                         }
                         Err(e) => {
+                            self.rescan();
+                            self.poke_watcher();
                             self.notify_bg("Quantize", e, true);
                         }
                     }
@@ -1584,6 +1636,7 @@ impl UiState {
             b,
             how,
             overwrite,
+            focus_new: !advance_next || next_clip.is_none(),
             auto_queue: self.settings.auto_queue_cuts,
             game: games::label(&src),
             cut_root: self.settings.effective_cut_folder(),
@@ -1647,7 +1700,7 @@ impl UiState {
         self.cut_in_flight = Some(job.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let CutJob { src, a, b, how, overwrite, auto_queue, game, cut_root, per_game } = job;
+            let CutJob { src, a, b, how, overwrite, focus_new, auto_queue, game, cut_root, per_game } = job;
             let out = if overwrite {
                 src.with_extension("oc-ow.mp4")
             } else {
@@ -1691,6 +1744,7 @@ impl UiState {
                         src,
                         res: Ok(final_path),
                         overwrite,
+                        focus_new,
                         auto_queue,
                     });
                 }
@@ -1700,6 +1754,7 @@ impl UiState {
                         src,
                         res: Err(format!("Cut failed: {e}")),
                         overwrite,
+                        focus_new,
                         auto_queue,
                     });
                 }
@@ -6484,8 +6539,9 @@ mod tests {
         st.execute(Action::QueueCompressToggle(clip_a.clone()), &canvas);
         assert!(!st.compress_selected.contains(&clip_a));
 
-        // 4. CutSaveAndNext trims clip_a in background, immediately advances to clip_b,
-        // auto-queues the new cut for Compress, and does NOT hijack Editor back to clip_a (cut)!
+        // 4. CutSaveAndNext trims clip_a in background, trashes original clip_a, advances to clip_b;
+        // CutSaveNew on clip_b trims clip_b, trashes original clip_b, transfers favorite, and focuses clip_b (cut)!
+        st.favorites.insert(clip_b.clone());
         st.trim_a = 0.5;
         st.trim_b = 2.0;
         st.execute(Action::CutSaveAndNext, &canvas);
@@ -6501,23 +6557,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(st.cut_in_flight.is_none() && st.cut_pending.is_empty(), "FIFO cut queue should finish cleanly");
-        assert_eq!(
-            st.player.as_ref().map(|p| p.path.as_path()),
-            Some(clip_b.as_path()),
-            "Background cut completion must not hijack Editor away from active clip"
-        );
         let cut_a = dir.join("clip_a (cut).mp4");
         let cut_b = dir.join("clip_b (cut).mp4");
         assert!(cut_a.exists() && cut_b.exists(), "both queued cuts must exist on disk");
+        assert!(!clip_a.exists() && !clip_b.exists(), "originals must be deleted (moved to Trash) after trimming");
+        assert_eq!(
+            st.player.as_ref().map(|p| p.path.as_path()),
+            Some(cut_b.as_path()),
+            "Trimming active clip must focus the new trimmed clip"
+        );
+        assert!(st.favorites.contains(&cut_b) && !st.favorites.contains(&clip_b), "favorite status transfers to trimmed clip");
         assert!(st.compress_selected.contains(&cut_a) && st.compress_selected.contains(&cut_b), "saved cuts must auto-queue for Compress");
 
-        // 5. Library Raw / Cut filter separates raw clips from newly saved cuts!
+        // 5. Library Raw / Cut filter separates remaining raw clip from newly saved cuts!
         st.execute(Action::SetLibKindFilter(CompressFilter::Raw), &canvas);
-        assert_eq!(st.visible_clips().len(), 3);
+        assert_eq!(st.visible_clips().len(), 1);
         st.execute(Action::SetLibKindFilter(CompressFilter::Cut), &canvas);
         assert_eq!(st.visible_clips().len(), 2);
         st.execute(Action::SetLibKindFilter(CompressFilter::All), &canvas);
-        assert_eq!(st.visible_clips().len(), 5);
+        assert_eq!(st.visible_clips().len(), 3);
 
         // 6. Enter confirms delete dialog when confirm_dialogs=true (keyboard-only triage!)
         st.open_clip(clip_c.clone(), false);
