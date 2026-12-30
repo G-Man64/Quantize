@@ -232,6 +232,7 @@ enum Action {
     ToggleSound,
     ToggleAutostart,
     ToggleUpdates,
+    ToggleConfirmDialogs,
     ToggleLog,
     OpenLogFolder,
     BrowseFolder,
@@ -1413,6 +1414,31 @@ impl UiState {
         });
     }
 
+    fn delete_clips_now(&mut self, paths: Vec<PathBuf>) {
+        let was_page = self.page;
+        let was_clip = self.player.as_ref().map(|p| p.path.clone());
+        let favs_had: Vec<PathBuf> = paths.iter().filter(|p| self.favorites.contains(*p)).cloned().collect();
+        let (moved, trashed) = media::recycle(&paths, false);
+        let pairs: Vec<(PathBuf, PathBuf)> = moved.into_iter().zip(trashed).collect();
+        if !pairs.is_empty() {
+            for (orig, _) in &pairs {
+                self.favorites.remove(orig);
+                self.selected.remove(orig);
+                if self.renaming.as_ref().is_some_and(|r| &r.path == orig) {
+                    self.renaming = None;
+                }
+            }
+            self.save_favorites();
+            if was_clip.as_ref().map_or(false, |c| pairs.iter().any(|(o, _)| o == c)) {
+                self.player = None;
+                self.page = Page::Library;
+            }
+            self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
+            self.rescan();
+            self.notify("Moved to Trash · Ctrl+Z to undo", false);
+        }
+    }
+
     fn execute(&mut self, act: Action, _canvas: &Canvas) {
         if !matches!(act, Action::OpenMenu(_) | Action::Nop) {
             self.menu = None;
@@ -1534,34 +1560,17 @@ impl UiState {
             Action::RevealClip(p) => media::reveal_in_file_manager(&p),
             Action::DeleteClips(paths) => {
                 if !paths.is_empty() {
-                    self.confirm_delete = Some(paths);
+                    if self.settings.confirm_dialogs {
+                        self.confirm_delete = Some(paths);
+                    } else {
+                        self.delete_clips_now(paths);
+                    }
                 }
             }
             Action::CancelDelete => self.confirm_delete = None,
             Action::ConfirmDelete => {
                 if let Some(paths) = self.confirm_delete.take() {
-                    let was_page = self.page;
-                    let was_clip = self.player.as_ref().map(|p| p.path.clone());
-                    let favs_had: Vec<PathBuf> = paths.iter().filter(|p| self.favorites.contains(*p)).cloned().collect();
-                    let (moved, trashed) = media::recycle(&paths, false);
-                    let pairs: Vec<(PathBuf, PathBuf)> = moved.into_iter().zip(trashed).collect();
-                    if !pairs.is_empty() {
-                        for (orig, _) in &pairs {
-                            self.favorites.remove(orig);
-                            self.selected.remove(orig);
-                            if self.renaming.as_ref().is_some_and(|r| &r.path == orig) {
-                                self.renaming = None;
-                            }
-                        }
-                        self.save_favorites();
-                        if was_clip.as_ref().map_or(false, |c| pairs.iter().any(|(o, _)| o == c)) {
-                            self.player = None;
-                            self.page = Page::Library;
-                        }
-                        self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
-                        self.rescan();
-                        self.notify("Moved to Trash · Ctrl+Z to undo", false);
-                    }
+                    self.delete_clips_now(paths);
                 }
             }
             Action::UndoDelete => {
@@ -1747,6 +1756,13 @@ impl UiState {
                 self.autostart = autostart_is_on();
             }
             Action::ToggleUpdates => { self.settings.updates = !self.settings.updates; self.save_settings(); }
+            Action::ToggleConfirmDialogs => {
+                self.settings.confirm_dialogs = !self.settings.confirm_dialogs;
+                if !self.settings.confirm_dialogs {
+                    self.confirm_delete = None;
+                }
+                self.save_settings();
+            }
             Action::ToggleLog => {
                 self.settings.log = !self.settings.log;
                 crate::log::set(self.settings.log);
@@ -4416,5 +4432,41 @@ mod tests {
 
         // Drawing while renaming with a selection must succeed cleanly without panicking.
         st.draw(&mut canvas);
+    }
+
+    #[test]
+    fn confirm_dialogs_toggle_controls_delete_prompt() {
+        let dir = std::env::temp_dir().join(format!("quantize-confirm-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("TestGame 2026-12-30 12-00-00.mp4");
+        std::fs::write(&clip, b"dummy mp4").unwrap();
+
+        let canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, folder: dir.clone(), ..Default::default() };
+        assert!(st.settings.confirm_dialogs);
+
+        // With confirmations enabled, deleting opens the confirmation dialog and leaves the file intact.
+        st.execute(Action::DeleteClips(vec![clip.clone()]), &canvas);
+        assert_eq!(st.confirm_delete.as_deref(), Some(&[clip.clone()][..]));
+        assert!(clip.exists());
+
+        // Toggling confirmations off clears any pending dialog and disables future prompts.
+        st.execute(Action::ToggleConfirmDialogs, &canvas);
+        assert!(!st.settings.confirm_dialogs);
+        assert!(st.confirm_delete.is_none());
+
+        // With confirmations disabled, deleting moves the clip to Trash immediately without prompting.
+        st.execute(Action::DeleteClips(vec![clip.clone()]), &canvas);
+        assert!(st.confirm_delete.is_none());
+        assert!(!clip.exists());
+        assert!(st.undo.is_some());
+
+        // Undo still restores the trashed clip cleanly.
+        st.execute(Action::UndoDelete, &canvas);
+        assert!(clip.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

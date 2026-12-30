@@ -152,6 +152,11 @@ impl UiState {
         ];
         self.group(c, x, y, w, "Appearance", rows);
 
+        let rows = vec![
+            row("Confirmation dialogs", "Ask before actions like deleting clips", Ctl::Toggle(self.settings.confirm_dialogs, Action::ToggleConfirmDialogs)),
+        ];
+        self.group(c, x, y, w, "Behavior", rows);
+
         let version_row = match &self.update_state {
             update::State::Loading(v, p) => row(
                 format!("Updating to v{v}"),
