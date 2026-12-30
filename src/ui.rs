@@ -226,6 +226,10 @@ enum Action {
     CutSaveNew,
     CutSaveAndNext,
     CutOverwrite,
+    PromptSaveCut(bool),
+    ConfirmSaveCut,
+    CancelSaveCut,
+    SaveCutInput,
     /// Takes the click and does nothing: the empty parts of a dialog.
     Nop,
     OpenMenu(Menu),
@@ -366,9 +370,20 @@ struct CutJob {
     overwrite: bool,
     focus_new: bool,
     auto_queue: bool,
+    custom_name: Option<String>,
     game: Option<String>,
     cut_root: PathBuf,
     per_game: bool,
+}
+
+struct SaveCutPrompt {
+    src: PathBuf,
+    a: f64,
+    b: f64,
+    how: Sound,
+    advance_next: bool,
+    was_playing: bool,
+    input: RenameState,
 }
 
 struct UndoEntry {
@@ -725,8 +740,9 @@ struct UiState {
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
 
-    // Delete confirmation, Undo, Banner, Export & FIFO background Cut Queue
+    // Delete confirmation, Save & Name prompt, Undo, Banner, Export & FIFO background Cut Queue
     confirm_delete: Option<Vec<PathBuf>>,
+    save_cut_prompt: Option<SaveCutPrompt>,
     undo: Option<UndoEntry>,
     banner: Option<(String, Instant, bool)>,
     exporting: Option<ExportProgress>,
@@ -905,6 +921,7 @@ impl UiState {
             add_game_open: false,
             running_apps: vec![],
             confirm_delete: None,
+            save_cut_prompt: None,
             undo: None,
             banner: updated.then(|| (format!("Updated to v{}", update::VERSION), Instant::now(), false)),
             exporting: None,
@@ -1610,6 +1627,60 @@ impl UiState {
         dirty
     }
 
+    fn open_save_cut_prompt(&mut self, advance_next: bool) {
+        let Some(ref mut pl) = self.player else { return };
+        let src = pl.path.clone();
+        let was_playing = pl.playing;
+        if was_playing {
+            pl.set_playing(false);
+        }
+        let how = Sound {
+            gain: pl.gain,
+            parts: pl.part_gains,
+            only_mix: false,
+            no_video: false,
+            bitrate: 0,
+        };
+        let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        self.renaming = None;
+        self.editing = None;
+        self.menu = None;
+        self.mixer_open = false;
+        self.editor_shortcuts_open = false;
+        self.save_cut_prompt = Some(SaveCutPrompt {
+            src: src.clone(),
+            a: self.trim_a,
+            b: self.trim_b,
+            how,
+            advance_next,
+            was_playing,
+            input: RenameState::select_all_new(src, stem),
+        });
+    }
+
+    fn cancel_save_cut_prompt(&mut self) {
+        if let Some(prompt) = self.save_cut_prompt.take() {
+            if prompt.was_playing {
+                if let Some(ref mut pl) = self.player {
+                    if pl.path == prompt.src {
+                        pl.set_playing(true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn confirm_save_cut_prompt(&mut self) {
+        let Some(prompt) = self.save_cut_prompt.take() else { return };
+        let clean = settings::file_name(&prompt.input.text);
+        if clean.is_empty() {
+            self.save_cut_prompt = Some(prompt);
+            self.notify("Enter a clip name", true);
+            return;
+        }
+        self.enqueue_cut_job(prompt.src, prompt.a, prompt.b, prompt.how, false, prompt.advance_next, Some(clean));
+    }
+
     fn start_export_cut(&mut self, overwrite: bool, advance_next: bool) {
         let Some(ref pl) = self.player else { return };
         let src = pl.path.clone();
@@ -1621,6 +1692,19 @@ impl UiState {
             no_video: false,
             bitrate: 0,
         };
+        self.enqueue_cut_job(src, a, b, how, overwrite, advance_next, None);
+    }
+
+    fn enqueue_cut_job(
+        &mut self,
+        src: PathBuf,
+        a: f64,
+        b: f64,
+        how: Sound,
+        overwrite: bool,
+        advance_next: bool,
+        custom_name: Option<String>,
+    ) {
         let next_clip = if advance_next {
             let vis = self.visible_clips();
             vis.iter().position(|c| c.path == src).and_then(|idx| {
@@ -1638,6 +1722,7 @@ impl UiState {
             overwrite,
             focus_new: !advance_next || next_clip.is_none(),
             auto_queue: self.settings.auto_queue_cuts,
+            custom_name,
             game: games::label(&src),
             cut_root: self.settings.effective_cut_folder(),
             per_game: self.settings.folders,
@@ -1700,7 +1785,7 @@ impl UiState {
         self.cut_in_flight = Some(job.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let CutJob { src, a, b, how, overwrite, focus_new, auto_queue, game, cut_root, per_game } = job;
+            let CutJob { src, a, b, how, overwrite, focus_new, auto_queue, custom_name, game, cut_root, per_game } = job;
             let out = if overwrite {
                 src.with_extension("oc-ow.mp4")
             } else {
@@ -1711,14 +1796,33 @@ impl UiState {
                     cut_root.clone()
                 };
                 let _ = std::fs::create_dir_all(&target_dir);
-                let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-                let mut cand = target_dir.join(format!("{stem} (cut).mp4"));
-                let mut i = 2;
-                while cand.exists() {
-                    cand = target_dir.join(format!("{stem} (cut {i}).mp4"));
-                    i += 1;
+                if let Some(name) = custom_name.filter(|s| !s.is_empty()) {
+                    let mut cand = target_dir.join(format!("{name}.mp4"));
+                    if cand == src {
+                        cand = target_dir.join(format!("{name} (cut).mp4"));
+                        let mut i = 2u32;
+                        while cand.exists() {
+                            cand = target_dir.join(format!("{name} (cut {i}).mp4"));
+                            i += 1;
+                        }
+                    } else {
+                        let mut i = 2u32;
+                        while cand.exists() {
+                            cand = target_dir.join(format!("{name} ({i}).mp4"));
+                            i += 1;
+                        }
+                    }
+                    cand
+                } else {
+                    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+                    let mut cand = target_dir.join(format!("{stem} (cut).mp4"));
+                    let mut i = 2u32;
+                    while cand.exists() {
+                        cand = target_dir.join(format!("{stem} (cut {i}).mp4"));
+                        i += 1;
+                    }
+                    cand
                 }
-                cand
             };
             let _ = tx.send(WorkerMsg::ExportProgress(Some(0.25), "Processing video & audio...".into()));
             let res = cut::cut(&src, &out, a, b, &how);
@@ -2358,6 +2462,10 @@ impl UiState {
             Action::CutSaveNew => self.start_export_cut(false, false),
             Action::CutSaveAndNext => self.start_export_cut(false, true),
             Action::CutOverwrite => self.start_export_cut(true, false),
+            Action::PromptSaveCut(advance_next) => self.open_save_cut_prompt(advance_next),
+            Action::ConfirmSaveCut => self.confirm_save_cut_prompt(),
+            Action::CancelSaveCut => self.cancel_save_cut_prompt(),
+            Action::SaveCutInput => {}
             // Settings actions
             Action::Preset(id) => {
                 if let Some(&(_, _, h, fps, q)) = PRESETS.iter().find(|p| p.0 == id) {
@@ -2733,7 +2841,7 @@ impl UiState {
             | Action::ScrollBarSet
             | Action::ScrollBarCompress
             | Action::ScrollBarEditorSide => CursorIcon::NsResize,
-            Action::SearchBox | Action::CompressSearchBox | Action::RenameTitle(_) => CursorIcon::Text,
+            Action::SearchBox | Action::CompressSearchBox | Action::RenameTitle(_) | Action::SaveCutInput => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
         self.hit_ex(rect, action, cursor, None)
@@ -2892,7 +3000,10 @@ impl UiState {
 
         // An open list or dialog covers what is below it: nothing there reacts to the mouse.
         let mouse = self.mouse;
-        if self.confirm_delete.is_some() || self.menu.as_ref().is_some_and(|m| m.bounds.has(mouse.0, mouse.1)) {
+        if self.confirm_delete.is_some()
+            || self.save_cut_prompt.is_some()
+            || self.menu.as_ref().is_some_and(|m| m.bounds.has(mouse.0, mouse.1))
+        {
             self.mouse = (-1.0, -1.0);
         }
         if let Some(m) = self.menu.as_mut() {
@@ -3026,11 +3137,54 @@ impl UiState {
             c.set_alpha(1.0);
         }
 
+        // Save & Name trimmed clip modal popup (triggered by Save & next or Ctrl+S in Editor)
+        if let Some((clip_len, advance_next)) = self.save_cut_prompt.as_ref().map(|p| ((p.b - p.a).max(0.0), p.advance_next)) {
+            let pop = self.mo.to("save_dlg", 0.0, 1.0, 15.0);
+            let all = r(0.0, 0.0, self.w, self.h);
+            c.fill(all, 0.0, C(0x000000, 0.58 * pop));
+            let _ = self.hit_ex(all, Action::CancelSaveCut, CursorIcon::Default, None);
+            let dw = 440.0f32.min(self.w - 32.0);
+            let dh = 182.0;
+            let dlg = r((self.w - dw) * 0.5, (self.h - dh) * 0.5 + (1.0 - pop) * 10.0, dw, dh);
+            c.set_alpha(0.25 + 0.75 * pop);
+            c.shadow(dlg, 14.0, 20.0, 0.72);
+            c.fill(dlg, 14.0, C(0x161616, 1.0));
+            c.ring(dlg.grow(-0.5), 13.5, wa(0.22), 1.0);
+            let _ = self.hit_ex(dlg, Action::Nop, CursorIcon::Default, None);
+
+            let dur_txt = format!("{:.1}s", clip_len);
+            let dur_w = (c.measure(&dur_txt, 11.5, true) + 16.0).max(46.0);
+            let dur_pill = r(dlg.right() - 20.0 - dur_w, dlg.y + 20.0, dur_w, 22.0);
+            c.fill(dur_pill, 6.0, C(0x232d26, 1.0));
+            c.text(&dur_txt, dur_pill, 11.5, true, Al::C, GREEN);
+
+            c.text("Name trimmed clip", r(dlg.x + 20.0, dlg.y + 19.0, dlg.w - dur_w - 48.0, 24.0), 15.0, true, Al::L, TEXT);
+            let sub = if advance_next {
+                "Original moves to Trash · opens next clip"
+            } else {
+                "Original moves to Trash · focuses new clip"
+            };
+            c.text(sub, r(dlg.x + 20.0, dlg.y + 45.0, dlg.w - 40.0, 18.0), 12.0, false, Al::L, SUB);
+
+            let input_r = r(dlg.x + 20.0, dlg.y + 76.0, dlg.w - 40.0, 34.0);
+            let _ = self.hit_ex(input_r, Action::SaveCutInput, CursorIcon::Text, None);
+            if let Some(ref mut prompt) = self.save_cut_prompt {
+                Self::draw_rename_state_box(c, &mut prompt.input, input_r, None);
+            }
+
+            let by = dlg.bottom() - 20.0 - CTL;
+            let go_lbl = if advance_next { "Save & next" } else { "Save cut" };
+            let gw = self.btn_w(c, go_lbl, true);
+            self.btn(c, r(dlg.right() - 20.0 - gw - 102.0, by, 94.0, CTL), "Cancel", None, false, false, Action::CancelSaveCut);
+            self.btn(c, r(dlg.right() - 20.0 - gw, by, gw, CTL), go_lbl, Some(icons::SCISSORS), false, true, Action::ConfirmSaveCut);
+            c.set_alpha(1.0);
+        }
+
         // Update active hover cursor + render floating tooltip for hovered controls
         let (mx, my) = self.mouse;
         if let Some(hit) = self.hits.iter().rev().find(|h| h.rect.has(mx, my)) {
             self.cursor = hit.cursor;
-            if self.dragging.is_none() && self.confirm_delete.is_none() {
+            if self.dragging.is_none() && self.confirm_delete.is_none() && self.save_cut_prompt.is_none() {
                 if let Some(tip) = hit.tip {
                     let tf = self.mo.to(("tip_in", tip), 0.0, 1.0, 11.0);
                     let (text, keys) = tip.split_once('\t').unwrap_or((tip, ""));
@@ -3925,35 +4079,41 @@ impl UiState {
         }
     }
 
-    pub(super) fn draw_inline_rename_box(&mut self, c: &mut Canvas, box_r: R, outer_clip: Option<R>) {
-        let text_r = r(box_r.x + 6.0, box_r.y + (box_r.h - 20.0) * 0.5, (box_r.w - 12.0).max(1.0), 20.0);
-        let ren_draw = self.renaming.as_mut().map(|ren| {
-            ren.text_rect = text_r;
-            (ren.text.clone(), ren.selection(), ren.cursor, ren.scroll_x)
-        });
-        if let Some((rtxt, (s0, s1), cur, scroll_x)) = ren_draw {
-            c.fill(box_r, 6.0, WELL);
-            c.ring(box_r.grow(-0.5), 5.5, wa(0.55), 1.0);
-            let inner = r(box_r.x + 2.0, box_r.y + 1.0, (box_r.w - 4.0).max(1.0), (box_r.h - 2.0).max(1.0));
-            let clip_r = match outer_clip {
-                Some(oc) => inner.intersect(oc),
-                None => inner,
-            };
-            if clip_r.w > 1.0 && clip_r.h > 1.0 {
-                c.set_clip(Some(clip_r));
-                if s0 != s1 {
-                    let x0 = text_r.x - scroll_x + c.text_x(&rtxt, s0, RENAME_FONT_SIZE, true);
-                    let x1 = text_r.x - scroll_x + c.text_x(&rtxt, s1, RENAME_FONT_SIZE, true);
-                    c.fill(r(x0 - 1.0, box_r.y + 3.0, (x1 - x0 + 2.0).max(2.0), box_r.h - 6.0), 3.0, C(0x3d6fb5, 0.80));
-                }
-                let total_w = c.text_x(&rtxt, rtxt.len(), RENAME_FONT_SIZE, true);
-                c.text(&rtxt, r(text_r.x - scroll_x, text_r.y, total_w + 16.0, text_r.h), RENAME_FONT_SIZE, true, Al::L, WHITE);
-                if s0 == s1 {
-                    let cx_caret = text_r.x - scroll_x + c.text_x(&rtxt, cur, RENAME_FONT_SIZE, true);
-                    c.fill(r(cx_caret, box_r.y + 4.0, 1.5, box_r.h - 8.0), 0.5, WHITE);
-                }
-                c.set_clip(outer_clip);
+    fn draw_rename_state_box(c: &mut Canvas, ren: &mut RenameState, box_r: R, outer_clip: Option<R>) {
+        let text_r = r(box_r.x + 8.0, box_r.y + (box_r.h - 20.0) * 0.5, (box_r.w - 16.0).max(1.0), 20.0);
+        ren.text_rect = text_r;
+        let (s0, s1) = ren.selection();
+        let cur = ren.cursor;
+        let scroll_x = ren.scroll_x;
+        let rtxt = &ren.text;
+
+        c.fill(box_r, 6.0, WELL);
+        c.ring(box_r.grow(-0.5), 5.5, wa(0.55), 1.0);
+        let inner = r(box_r.x + 2.0, box_r.y + 1.0, (box_r.w - 4.0).max(1.0), (box_r.h - 2.0).max(1.0));
+        let clip_r = match outer_clip {
+            Some(oc) => inner.intersect(oc),
+            None => inner,
+        };
+        if clip_r.w > 1.0 && clip_r.h > 1.0 {
+            c.set_clip(Some(clip_r));
+            if s0 != s1 {
+                let x0 = text_r.x - scroll_x + c.text_x(rtxt, s0, RENAME_FONT_SIZE, true);
+                let x1 = text_r.x - scroll_x + c.text_x(rtxt, s1, RENAME_FONT_SIZE, true);
+                c.fill(r(x0 - 1.0, box_r.y + 4.0, (x1 - x0 + 2.0).max(2.0), (box_r.h - 8.0).max(4.0)), 3.0, C(0x3d6fb5, 0.80));
             }
+            let total_w = c.text_x(rtxt, rtxt.len(), RENAME_FONT_SIZE, true);
+            c.text(rtxt, r(text_r.x - scroll_x, text_r.y, total_w + 16.0, text_r.h), RENAME_FONT_SIZE, true, Al::L, WHITE);
+            if s0 == s1 {
+                let cx_caret = text_r.x - scroll_x + c.text_x(rtxt, cur, RENAME_FONT_SIZE, true);
+                c.fill(r(cx_caret, box_r.y + 5.0, 1.5, (box_r.h - 10.0).max(6.0)), 0.5, WHITE);
+            }
+            c.set_clip(outer_clip);
+        }
+    }
+
+    pub(super) fn draw_inline_rename_box(&mut self, c: &mut Canvas, box_r: R, outer_clip: Option<R>) {
+        if let Some(ref mut ren) = self.renaming {
+            Self::draw_rename_state_box(c, ren, box_r, outer_clip);
         }
     }
 
@@ -4083,6 +4243,45 @@ impl UiState {
         }
     }
 
+    fn begin_rename_state_click(ren: &mut RenameState, text_rect: R, mx: f32, my: f32, shift: bool, canvas: &Canvas) -> bool {
+        ren.text_rect = text_rect;
+        let idx = canvas.text_index_at(&ren.text, mx - ren.text_rect.x + ren.scroll_x, RENAME_FONT_SIZE, true);
+        let now = Instant::now();
+        let clicks = match ren.last_click {
+            Some((t, (lx, ly), count))
+                if now.duration_since(t) <= Duration::from_millis(400)
+                    && (mx - lx).hypot(my - ly) <= 6.0 =>
+            {
+                if count >= 3 { 1 } else { count + 1 }
+            }
+            _ => 1,
+        };
+        ren.last_click = Some((now, (mx, my), clicks));
+        match clicks {
+            2 => {
+                let (a, b) = ren.word_bounds_at(idx);
+                ren.anchor = a;
+                ren.cursor = b;
+                ren.ensure_cursor_visible(canvas);
+                false
+            }
+            3 => {
+                ren.select_all();
+                false
+            }
+            _ => {
+                if shift {
+                    ren.cursor = idx;
+                } else {
+                    ren.anchor = idx;
+                    ren.cursor = idx;
+                }
+                ren.ensure_cursor_visible(canvas);
+                true
+            }
+        }
+    }
+
     fn apply_drag(&mut self, mx: f32, my: f32, canvas: &Canvas) {
         let Some(ref d) = self.dragging.clone() else { return };
         if let Action::RenameTitle(_) = d {
@@ -4090,6 +4289,14 @@ impl UiState {
                 let rel_x = mx - ren.text_rect.x + ren.scroll_x;
                 ren.cursor = canvas.text_index_at(&ren.text, rel_x, RENAME_FONT_SIZE, true);
                 ren.ensure_cursor_visible(canvas);
+            }
+            return;
+        }
+        if let Action::SaveCutInput = d {
+            if let Some(ref mut prompt) = self.save_cut_prompt {
+                let rel_x = mx - prompt.input.text_rect.x + prompt.input.scroll_x;
+                prompt.input.cursor = canvas.text_index_at(&prompt.input.text, rel_x, RENAME_FONT_SIZE, true);
+                prompt.input.ensure_cursor_visible(canvas);
             }
             return;
         }
@@ -4245,14 +4452,124 @@ impl UiState {
         }
     }
 
+    fn apply_text_input_key(ren: &mut RenameState, key: &WKey, mods: ModifiersState, canvas: &Canvas) {
+        let ctrl = mods.control_key();
+        let shift = mods.shift_key();
+        let alt = mods.alt_key();
+        let sup = mods.super_key();
+        match key {
+            WKey::Named(NamedKey::Backspace) => {
+                if !ren.delete_selection() && ren.cursor > 0 {
+                    let prev = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
+                    ren.text.replace_range(prev..ren.cursor, "");
+                    ren.cursor = prev;
+                    ren.anchor = prev;
+                }
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Named(NamedKey::Delete) => {
+                if !ren.delete_selection() && ren.cursor < ren.text.len() {
+                    let next = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
+                    ren.text.replace_range(ren.cursor..next, "");
+                    ren.anchor = ren.cursor;
+                }
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Named(NamedKey::ArrowLeft) => {
+                if shift {
+                    ren.cursor = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
+                } else if ren.has_selection() {
+                    let (a, _) = ren.selection();
+                    ren.anchor = a;
+                    ren.cursor = a;
+                } else {
+                    ren.cursor = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
+                    ren.anchor = ren.cursor;
+                }
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Named(NamedKey::ArrowRight) => {
+                if shift {
+                    ren.cursor = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
+                } else if ren.has_selection() {
+                    let (_, b) = ren.selection();
+                    ren.anchor = b;
+                    ren.cursor = b;
+                } else {
+                    ren.cursor = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
+                    ren.anchor = ren.cursor;
+                }
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Named(NamedKey::Home) => {
+                ren.cursor = 0;
+                if !shift {
+                    ren.anchor = 0;
+                }
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Named(NamedKey::End) => {
+                ren.cursor = ren.text.len();
+                if !shift {
+                    ren.anchor = ren.cursor;
+                }
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Named(NamedKey::Space) if !ctrl && !alt && !sup => {
+                ren.insert(" ");
+                ren.ensure_cursor_visible(canvas);
+            }
+            WKey::Character(s) if ctrl && !alt && !sup => match s.as_str().to_lowercase().as_str() {
+                "a" => ren.select_all(),
+                "c" => {
+                    if ren.has_selection() {
+                        media::copy_text_to_clipboard(ren.selected_text());
+                    }
+                }
+                "x" => {
+                    if ren.has_selection() {
+                        media::copy_text_to_clipboard(ren.selected_text());
+                        ren.delete_selection();
+                        ren.ensure_cursor_visible(canvas);
+                    }
+                }
+                "v" => {
+                    if let Some(clip) = media::paste_text_from_clipboard() {
+                        ren.insert(&clip);
+                        ren.ensure_cursor_visible(canvas);
+                    }
+                }
+                _ => {}
+            },
+            WKey::Character(s) if !ctrl && !alt && !sup => {
+                ren.insert(s.as_str());
+                ren.ensure_cursor_visible(canvas);
+            }
+            _ => {}
+        }
+    }
+
+    fn save_cut_prompt_key(&mut self, key: &WKey, canvas: &Canvas) -> bool {
+        if self.save_cut_prompt.is_none() {
+            return false;
+        }
+        match key {
+            WKey::Named(NamedKey::Escape) => self.cancel_save_cut_prompt(),
+            WKey::Named(NamedKey::Enter) => self.confirm_save_cut_prompt(),
+            _ => {
+                let mods = self.mods;
+                if let Some(ref mut prompt) = self.save_cut_prompt {
+                    Self::apply_text_input_key(&mut prompt.input, key, mods, canvas);
+                }
+            }
+        }
+        true
+    }
+
     fn rename_key(&mut self, key: &WKey, canvas: &Canvas) -> bool {
         if self.renaming.is_none() {
             return false;
         }
-        let ctrl = self.mods.control_key();
-        let shift = self.mods.shift_key();
-        let alt = self.mods.alt_key();
-        let sup = self.mods.super_key();
         match key {
             WKey::Named(NamedKey::Escape) => {
                 self.renaming = None;
@@ -4260,114 +4577,12 @@ impl UiState {
             WKey::Named(NamedKey::Enter) => {
                 self.commit_rename();
             }
-            WKey::Named(NamedKey::Backspace) => {
+            _ => {
+                let mods = self.mods;
                 if let Some(ren) = self.renaming.as_mut() {
-                    if !ren.delete_selection() && ren.cursor > 0 {
-                        let prev = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
-                        ren.text.replace_range(prev..ren.cursor, "");
-                        ren.cursor = prev;
-                        ren.anchor = prev;
-                    }
-                    ren.ensure_cursor_visible(canvas);
+                    Self::apply_text_input_key(ren, key, mods, canvas);
                 }
             }
-            WKey::Named(NamedKey::Delete) => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    if !ren.delete_selection() && ren.cursor < ren.text.len() {
-                        let next = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
-                        ren.text.replace_range(ren.cursor..next, "");
-                        ren.anchor = ren.cursor;
-                    }
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            WKey::Named(NamedKey::ArrowLeft) => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    if shift {
-                        ren.cursor = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
-                    } else if ren.has_selection() {
-                        let (a, _) = ren.selection();
-                        ren.anchor = a;
-                        ren.cursor = a;
-                    } else {
-                        ren.cursor = if ctrl { ren.prev_word(ren.cursor) } else { ren.prev_char(ren.cursor) };
-                        ren.anchor = ren.cursor;
-                    }
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            WKey::Named(NamedKey::ArrowRight) => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    if shift {
-                        ren.cursor = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
-                    } else if ren.has_selection() {
-                        let (_, b) = ren.selection();
-                        ren.anchor = b;
-                        ren.cursor = b;
-                    } else {
-                        ren.cursor = if ctrl { ren.next_word(ren.cursor) } else { ren.next_char(ren.cursor) };
-                        ren.anchor = ren.cursor;
-                    }
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            WKey::Named(NamedKey::Home) => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    ren.cursor = 0;
-                    if !shift {
-                        ren.anchor = 0;
-                    }
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            WKey::Named(NamedKey::End) => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    ren.cursor = ren.text.len();
-                    if !shift {
-                        ren.anchor = ren.cursor;
-                    }
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            WKey::Named(NamedKey::Space) if !ctrl && !alt && !sup => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    ren.insert(" ");
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            WKey::Character(s) if ctrl && !alt && !sup => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    match s.as_str().to_lowercase().as_str() {
-                        "a" => ren.select_all(),
-                        "c" => {
-                            if ren.has_selection() {
-                                media::copy_text_to_clipboard(ren.selected_text());
-                            }
-                        }
-                        "x" => {
-                            if ren.has_selection() {
-                                media::copy_text_to_clipboard(ren.selected_text());
-                                ren.delete_selection();
-                                ren.ensure_cursor_visible(canvas);
-                            }
-                        }
-                        "v" => {
-                            if let Some(clip) = media::paste_text_from_clipboard() {
-                                ren.insert(&clip);
-                                ren.ensure_cursor_visible(canvas);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            WKey::Character(s) if !ctrl && !alt && !sup => {
-                if let Some(ren) = self.renaming.as_mut() {
-                    ren.insert(s.as_str());
-                    ren.ensure_cursor_visible(canvas);
-                }
-            }
-            _ => {}
         }
         true
     }
@@ -4394,6 +4609,11 @@ impl UiState {
             } else if matches!(ev.logical_key, WKey::Named(NamedKey::Escape)) {
                 self.listening_key = None;
             }
+            return;
+        }
+
+        // Save & Name clip modal popup
+        if self.save_cut_prompt_key(&ev.logical_key, canvas) {
             return;
         }
 
@@ -4437,7 +4657,7 @@ impl UiState {
                 if self.confirm_delete.is_some() {
                     self.execute(Action::ConfirmDelete, canvas);
                 } else if ctrl && self.page == Page::Editor {
-                    self.execute(Action::CutSaveAndNext, canvas);
+                    self.execute(Action::PromptSaveCut(true), canvas);
                 } else if self.page == Page::Compress {
                     if self.paste_active {
                         self.execute(Action::PasteNextManual, canvas);
@@ -4583,8 +4803,8 @@ impl UiState {
                         self.execute(Action::UndoDelete, canvas);
                     }
                 }
-                (true, "s") if shift && self.page == Page::Editor => self.execute(Action::CutSaveAndNext, canvas),
-                (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
+                (true, "s") if shift && self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
+                (true, "s") if self.page == Page::Editor => self.execute(Action::PromptSaveCut(true), canvas),
                 (true, "r") if matches!(self.page, Page::Editor | Page::Viewer) => {
                     if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
                         self.execute(Action::RenameClip(p), canvas);
@@ -5129,6 +5349,14 @@ impl ApplicationHandler<UiWake> for UiApp {
                                 if self.state.begin_title_click(p.clone(), text_r, mx, my, &self.canvas) {
                                     self.state.dragging = Some(Action::RenameTitle(p));
                                 }
+                            } else if let Action::SaveCutInput = act {
+                                let text_r = r(rect.x + 8.0, rect.y + (rect.h - 20.0) * 0.5, (rect.w - 16.0).max(1.0), 20.0);
+                                let shift = self.state.mods.shift_key();
+                                if let Some(ref mut prompt) = self.state.save_cut_prompt {
+                                    if UiState::begin_rename_state_click(&mut prompt.input, text_r, mx, my, shift, &self.canvas) {
+                                        self.state.dragging = Some(Action::SaveCutInput);
+                                    }
+                                }
                             } else if matches!(
                                 act,
                                 Action::SeekBar
@@ -5241,6 +5469,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                     || self.state.mixer_open
                     || self.state.editor_shortcuts_open
                     || self.state.renaming.is_some()
+                    || self.state.save_cut_prompt.is_some()
                     || (self.state.daemon_state == 2 && self.state.film_ms > 0);
                 let ui_needed = full_ui || self.bar_only_dirty;
                 self.dirty = false;
@@ -6735,6 +6964,91 @@ mod tests {
             let landed = pl.cur_frame_pts();
             assert!((landed - 3.3).abs() <= 0.10, "coalesced rapid scrub landed at {landed:.3}s instead of ~3.30s");
         }
+
+        st.close_player();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_next_prompts_for_name_saves_and_advances() {
+        let dir = std::env::temp_dir().join(format!("quantize-save-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_a = dir.join("clip_a.mp4");
+        let clip_b = dir.join("clip_b.mp4");
+        make_test_mp4(&clip_a, 3, 30);
+        std::fs::copy(&clip_a, &clip_b).unwrap();
+
+        let mut canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.resize(1280, 773, 1.0);
+        st.settings = Settings {
+            unread: true,
+            folder: dir.clone(),
+            sort: 4, // Name order: [clip_a, clip_b]
+            auto_queue_cuts: true,
+            ..Default::default()
+        };
+        st.rescan();
+        st.open_clip(clip_a.clone(), true);
+        st.trim_a = 0.4;
+        st.trim_b = 1.9;
+        assert!(st.player.as_ref().unwrap().playing);
+
+        // 1. Triggering PromptSaveCut(true) (Save & next / Ctrl+S) opens name popup with full stem selected and pauses playback
+        st.execute(Action::PromptSaveCut(true), &canvas);
+        assert!(st.save_cut_prompt.is_some());
+        assert!(!st.player.as_ref().unwrap().playing, "popup should pause playback while naming");
+        assert_eq!(st.save_cut_prompt.as_ref().unwrap().input.selected_text(), "clip_a");
+        st.draw(&mut canvas);
+
+        // Escape cancels popup and resumes playback cleanly without modifying files
+        assert!(st.save_cut_prompt_key(&WKey::Named(NamedKey::Escape), &canvas));
+        assert!(st.save_cut_prompt.is_none());
+        assert!(st.player.as_ref().unwrap().playing);
+        assert!(clip_a.exists());
+
+        // 2. Open again, type custom name "Ace 4K", press Enter -> saves as "Ace 4K.mp4" & immediately moves to clip_b!
+        st.execute(Action::PromptSaveCut(true), &canvas);
+        for ch in ["Ace", "4K"] {
+            if ch == "4K" {
+                assert!(st.save_cut_prompt_key(&WKey::Named(NamedKey::Space), &canvas));
+            }
+            assert!(st.save_cut_prompt_key(&WKey::Character(ch.into()), &canvas));
+        }
+        assert!(st.save_cut_prompt_key(&WKey::Named(NamedKey::Enter), &canvas));
+        assert!(st.save_cut_prompt.is_none());
+        assert_eq!(
+            st.player.as_ref().map(|p| p.path.as_path()),
+            Some(clip_b.as_path()),
+            "Confirming Save & next popup must immediately advance to next clip"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (st.cut_in_flight.is_some() || !st.cut_pending.is_empty()) && Instant::now() < deadline {
+            st.poll_worker();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let custom_out = dir.join("Ace 4K.mp4");
+        assert!(custom_out.exists(), "custom-named cut should be written to disk");
+        assert!(!clip_a.exists(), "original clip_a should be trashed after trim");
+        assert!(st.compress_selected.contains(&custom_out), "custom-named cut should auto-queue for Compress");
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(clip_b.as_path()));
+
+        // 3. On the last clip (clip_b), keeping the pre-filled name and pressing Enter saves safely as "clip_b (cut).mp4",
+        // trashes original clip_b, and focuses the new cut!
+        st.trim_a = 0.2;
+        st.trim_b = 1.6;
+        st.execute(Action::PromptSaveCut(true), &canvas);
+        assert!(st.save_cut_prompt_key(&WKey::Named(NamedKey::Enter), &canvas));
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        while (st.cut_in_flight.is_some() || !st.cut_pending.is_empty()) && Instant::now() < deadline2 {
+            st.poll_worker();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let last_out = dir.join("clip_b (cut).mp4");
+        assert!(last_out.exists() && !clip_b.exists());
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(last_out.as_path()));
 
         st.close_player();
         let _ = std::fs::remove_dir_all(&dir);
