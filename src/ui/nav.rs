@@ -54,6 +54,18 @@ impl UiState {
         self.page == page || (page == Page::Library && self.page == Page::Viewer)
     }
 
+    fn compress_tab_badge(&self) -> Option<(String, C)> {
+        if self.compress_running {
+            let (overall, _, _, _, _) = self.compress_overall_stats();
+            let pct = (overall * 100.0).round() as u32;
+            Some((format!("{pct}%"), GREEN))
+        } else if !self.compress_selected.is_empty() {
+            Some((self.compress_selected.len().to_string(), WHITE))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn draw_rail(&mut self, c: &mut Canvas) {
         if let Some(ref logo) = self.logo {
             c.image(logo, r((RAIL - 30.0) * 0.5, (BAR - 30.0) * 0.5, 30.0, 30.0), 0.0);
@@ -96,7 +108,17 @@ impl UiState {
                     c.ring(db.grow(-0.5), 10.5, wa((0.08 * h + 0.12 * on + 0.14 * p).min(0.32)), 1.0);
                 }
                 c.text(t.name, r(db.x + ITEM + 4.0, db.y, 76.0, ITEM), 14.0, active, Al::L, col);
-                if let Some((_, keys)) = t.tip.split_once('\t') {
+                if t.page == Page::Compress {
+                    if let Some((badge, bcol)) = self.compress_tab_badge() {
+                        let bw = (c.measure(&badge, 10.5, true) + 12.0).max(22.0);
+                        let br = r(db.right() - bw - 10.0, db.y + (ITEM - 18.0) * 0.5, bw, 18.0);
+                        c.fill(br, 9.0, if bcol == GREEN { C(0x1f3526, 1.0) } else { C(0x2a2a2a, 1.0) });
+                        c.ring(br.grow(-0.5), 8.5, C(bcol.0, 0.45), 1.0);
+                        c.text(&badge, br, 10.5, true, Al::C, bcol);
+                    } else if let Some((_, keys)) = t.tip.split_once('\t') {
+                        c.text(keys, r(db.right() - 60.0, db.y, 48.0, ITEM), 11.5, false, Al::R, C(SUB.0, h * 0.85));
+                    }
+                } else if let Some((_, keys)) = t.tip.split_once('\t') {
                     c.text(keys, r(db.right() - 60.0, db.y, 48.0, ITEM), 11.5, false, Al::R, C(SUB.0, h * 0.85));
                 }
             } else {
@@ -107,6 +129,15 @@ impl UiState {
                 }
             }
             c.icon(t.icon, r(db.x, db.y, ITEM, ITEM), 21.0 + 0.8 * h - 0.6 * p, col);
+            if !wide && t.page == Page::Compress {
+                if let Some((badge, bcol)) = self.compress_tab_badge() {
+                    let bw = (c.measure(&badge, 9.5, true) + 8.0).clamp(16.0, 32.0);
+                    let br = r(db.right() - bw + 3.0, db.y + 1.0, bw, 15.0);
+                    c.fill(br, 7.5, if bcol == GREEN { C(0x1f3526, 1.0) } else { C(0x2d2d2d, 1.0) });
+                    c.ring(br.grow(-0.5), 7.0, C(bcol.0, 0.55), 1.0);
+                    c.text(&badge, br, 9.5, true, Al::C, bcol);
+                }
+            }
             // Subtle hover pip at the left edge for non-active hovered tabs
             if !active && h > 0.05 {
                 let len = 14.0 * h;
@@ -144,7 +175,35 @@ impl UiState {
             }
             let tw = c.measure(name, 16.0, true) + 4.0;
             c.text(name, r(x, y, tw, CTL), 16.0, true, Al::L, TEXT);
-            x + tw
+            let mut end_x = x + tw;
+            if matches!(self.page, Page::Viewer | Page::Editor) {
+                if let Some((pos_txt, clip_name, is_cut)) = self.active_clip_header_info() {
+                    let max_ctx_w = (main.right() - 340.0 - (end_x + 12.0)).max(0.0);
+                    if max_ctx_w > 90.0 {
+                        let mut cx = end_x + 12.0;
+                        let pw = c.measure(&pos_txt, 11.5, true) + 14.0;
+                        let pr = r(cx, y + 5.0, pw, 22.0);
+                        c.fill(pr, 6.0, C(0x1f1f1f, 1.0));
+                        c.ring(pr.grow(-0.5), 5.5, wa(0.10), 1.0);
+                        c.text(&pos_txt, pr, 11.5, true, Al::C, SUB);
+                        cx += pw + 8.0;
+                        if is_cut && cx + 44.0 < end_x + 12.0 + max_ctx_w {
+                            let cr = r(cx, y + 6.0, 34.0, 20.0);
+                            c.fill(cr, 5.0, C(0x232d26, 1.0));
+                            c.text("Cut", cr, 10.5, true, Al::C, GREEN);
+                            cx += 42.0;
+                        }
+                        let rem = (end_x + 12.0 + max_ctx_w - cx).max(0.0);
+                        if rem > 40.0 {
+                            c.text(&clip_name, r(cx, y, rem, CTL), 13.0, false, Al::L, SUB);
+                            end_x = cx + c.measure(&clip_name, 13.0, false).min(rem);
+                        } else {
+                            end_x = cx;
+                        }
+                    }
+                }
+            }
+            end_x
         } else {
             self.draw_tabs(c, main.x + 4.0, y)
         };
@@ -164,7 +223,19 @@ impl UiState {
             x += tw + 20.0;
         }
         for t in &TABS {
-            let label = if short { "" } else { t.name };
+            let owned_label;
+            let label: &str = if short {
+                ""
+            } else if t.page == Page::Compress {
+                if let Some((badge, _)) = self.compress_tab_badge() {
+                    owned_label = format!("{} ({badge})", t.name);
+                    &owned_label
+                } else {
+                    t.name
+                }
+            } else {
+                t.name
+            };
             let w = self.btn_w(c, label, true).max(40.0);
             self.btn_tip(c, r(x, y, w, CTL), label, Some(t.icon), self.on_tab(t.page), false, Action::Page(t.page), Some(t.tip));
             x += w + 8.0;

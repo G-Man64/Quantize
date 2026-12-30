@@ -155,6 +155,7 @@ pub fn small_to(
     }
     let _ = std::fs::remove_file(&pic);
     let _ = std::fs::remove_file(&snd);
+    let _ = std::fs::remove_file(&out);
     if dest_dir.is_some() {
         let _ = std::fs::remove_dir_all(&work_dir);
     }

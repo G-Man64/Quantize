@@ -43,57 +43,115 @@ fn fmt_eta(sec: u32) -> String {
 }
 
 impl UiState {
+    pub(super) fn refresh_compressed_stems(&mut self) {
+        self.compressed_stems.clear();
+        let dir = self.settings.effective_compressed_folder();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() && media::is_video_ext(&p) {
+                    if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()) {
+                        self.compressed_stems.insert(stem);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_already_compressed(&self, clip: &Clip) -> bool {
+        if self.compressed_stems.is_empty() {
+            return false;
+        }
+        let stem = clip.name().to_lowercase();
+        self.compressed_stems.contains(&stem)
+            || self.compressed_stems.contains(&format!("{stem} (discord)"))
+    }
+
     pub(super) fn compress_visible_indices(&self) -> Vec<usize> {
+        let q = self.compress_search.trim().to_lowercase();
         let mut out = Vec::with_capacity(self.clips.len());
         for (i, c) in self.clips.iter().enumerate() {
             match self.compress_filter {
-                CompressFilter::All => out.push(i),
-                CompressFilter::Raw if c.kind == media::ClipKind::Raw => out.push(i),
-                CompressFilter::Cut if c.kind == media::ClipKind::Cut => out.push(i),
-                _ => {}
+                CompressFilter::All => {}
+                CompressFilter::Raw if c.kind == media::ClipKind::Raw => {}
+                CompressFilter::Cut if c.kind == media::ClipKind::Cut => {}
+                _ => continue,
             }
+            if self.compress_fav_only && !self.favorites.contains(&c.path) {
+                continue;
+            }
+            if self.compress_queued_only && !self.compress_selected.contains(&c.path) {
+                continue;
+            }
+            if let Some(ref gf) = self.compress_game_filter {
+                if c.game.as_deref() != Some(gf.as_str()) {
+                    continue;
+                }
+            }
+            if !q.is_empty() {
+                let hit = c.name().to_lowercase().contains(&q)
+                    || c.game.as_deref().unwrap_or("").to_lowercase().contains(&q);
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(i);
         }
         out
     }
 
-    pub(super) fn start_batch_compress(&mut self) {
-        if self.compress_running || self.compress_selected.is_empty() {
-            return;
-        }
-        self.stop_paste_queue();
-
-        let mut jobs = Vec::new();
-        for c in &self.clips {
-            if self.compress_selected.contains(&c.path) {
-                jobs.push(CompressJob {
-                    src: c.path.clone(),
-                    name: c.name(),
-                    kind: c.kind,
-                    src_bytes: c.bytes,
-                    dur: c.len,
-                    status: JobStatus::Pending,
-                });
+    /// Weighted overall batch progress `(overall_frac, done_n, fail_n, total_out_bytes, active_speed)`.
+    pub(super) fn compress_overall_stats(&self) -> (f32, usize, usize, u64, f32) {
+        let mut done_n = 0usize;
+        let mut fail_n = 0usize;
+        let mut total_out_bytes = 0u64;
+        let mut active_speed = 0.0f32;
+        let mut total_w = 0.0f64;
+        let mut done_w = 0.0f64;
+        for j in &self.compress_jobs {
+            let w = j.dur.filter(|&d| d > 0.2).unwrap_or_else(|| (j.src_bytes as f64 / 1_000_000.0).max(1.0));
+            total_w += w;
+            match &j.status {
+                JobStatus::Done { bytes, .. } => {
+                    done_n += 1;
+                    done_w += w;
+                    total_out_bytes += *bytes;
+                }
+                JobStatus::Failed(_) | JobStatus::Cancelled => {
+                    fail_n += 1;
+                    done_w += w;
+                }
+                JobStatus::Running { frac, speed_x, .. } => {
+                    done_w += w * (frac.clamp(0.0, 1.0) as f64);
+                    active_speed = *speed_x;
+                }
+                JobStatus::Pending => {}
             }
         }
-        if jobs.is_empty() {
+        let overall = if total_w > 0.0 { (done_w / total_w) as f32 } else { 0.0 }.clamp(0.0, 1.0);
+        (overall, done_n, fail_n, total_out_bytes, active_speed)
+    }
+
+    fn spawn_compress_worker(&mut self, indices: Vec<usize>) {
+        if indices.is_empty() {
             return;
         }
-
         let dest_dir = self.settings.effective_compressed_folder();
         let mb = self.settings.discord_mb;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.compress_cancel = cancel.clone();
-        self.compress_jobs = jobs.clone();
         self.compress_running = true;
         self.compress_started = Some(Instant::now());
         self.compress_dest = Some(dest_dir.clone());
-        self.compress_scroll = 0.0;
-        self.compress_scroll_target = 0.0;
+        let jobs_to_run: Vec<(usize, CompressJob)> = indices
+            .into_iter()
+            .filter_map(|idx| self.compress_jobs.get(idx).cloned().map(|j| (idx, j)))
+            .collect();
 
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = std::fs::create_dir_all(&dest_dir);
-            for (idx, job) in jobs.iter().enumerate() {
+            for (idx, job) in jobs_to_run {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = tx.send(WorkerMsg::BatchJobUpdate(idx, JobStatus::Cancelled));
                     continue;
@@ -146,6 +204,51 @@ impl UiState {
             }
             let _ = tx.send(WorkerMsg::BatchFinished);
         });
+    }
+
+    pub(super) fn start_batch_compress(&mut self) {
+        if self.compress_running || self.compress_selected.is_empty() {
+            return;
+        }
+        self.stop_paste_queue();
+
+        let mut jobs = Vec::new();
+        for c in &self.clips {
+            if self.compress_selected.contains(&c.path) {
+                jobs.push(CompressJob {
+                    src: c.path.clone(),
+                    name: c.name(),
+                    kind: c.kind,
+                    src_bytes: c.bytes,
+                    dur: c.len,
+                    status: JobStatus::Pending,
+                });
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+
+        let indices: Vec<usize> = (0..jobs.len()).collect();
+        self.compress_jobs = jobs;
+        self.compress_scroll = 0.0;
+        self.compress_scroll_target = 0.0;
+        self.spawn_compress_worker(indices);
+    }
+
+    pub(super) fn retry_failed_compress(&mut self) {
+        if self.compress_running {
+            return;
+        }
+        self.stop_paste_queue();
+        let mut indices = Vec::new();
+        for (i, j) in self.compress_jobs.iter_mut().enumerate() {
+            if matches!(j.status, JobStatus::Failed(_) | JobStatus::Cancelled) {
+                j.status = JobStatus::Pending;
+                indices.push(i);
+            }
+        }
+        self.spawn_compress_worker(indices);
     }
 
     pub(super) fn stop_paste_queue(&mut self) {
@@ -311,7 +414,66 @@ impl UiState {
             if rx > left + fw + 8.0 {
                 self.select(c, r(rx, y, mb_w, CTL), Menu::DiscordLimit, None, &mb_label, Some("Target Discord upload limit"));
             }
-            y += CTL + 12.0;
+            y += CTL + 10.0;
+
+            // Row 2: Search, Favorites, Queued-only, Game filter, Uncompressed select & live batch summary
+            let vis = self.compress_visible_indices();
+            let sb_w = (full_w * 0.23).clamp(150.0, 220.0);
+            let sb = r(left, y, sb_w, CTL);
+            let shov = self.hit(sb, Action::CompressSearchBox);
+            let sh = self.mo.on("csearch_hov", shov, 12.0);
+            c.sunk(sb, 8.0);
+            if self.compress_search_focus {
+                c.ring(sb.grow(-0.5), 7.5, wa(0.45), 1.0);
+            } else if sh > 0.04 {
+                c.ring(sb.grow(-0.5), 7.5, wa(0.18 * sh), 1.0);
+            }
+            c.icon(icons::SEARCH, r(sb.x + 8.0, sb.y, 18.0, sb.h), 15.0, mix(SUB, WHITE, if self.compress_search_focus { 1.0 } else { sh * 0.6 }));
+            let stxt = if self.compress_search.is_empty() { "Search..." } else { &self.compress_search };
+            c.text(stxt, r(sb.x + 30.0, sb.y, sb.w - 38.0, sb.h), 12.5, false, Al::L, if self.compress_search.is_empty() { DIM } else { TEXT });
+
+            let mut fx = sb.right() + 8.0;
+            self.btn_tip(c, r(fx, y, 32.0, CTL), "", Some(icons::STAR), self.compress_fav_only, false, Action::ToggleCompressFavFilter, Some("Favorites only"));
+            fx += 40.0;
+            let q_lbl = if sel_n > 0 { format!("Queued ({sel_n})") } else { "Queued".into() };
+            let qw = self.btn_w(c, &q_lbl, false);
+            self.btn_tip(c, r(fx, y, qw, CTL), &q_lbl, None, self.compress_queued_only, false, Action::ToggleCompressQueuedOnly, Some("Show queued clips only"));
+            fx += qw + 8.0;
+            let g_lbl = self.compress_game_filter.clone().unwrap_or_else(|| "All games".into());
+            let gw = 132.0;
+            if fx + gw <= right {
+                self.select(c, r(fx, y, gw, CTL), Menu::CompressGame, None, &g_lbl, Some("Filter by game"));
+                fx += gw + 10.0;
+            }
+
+            let uncomp_vis = vis.iter().filter(|&&ci| !self.is_already_compressed(&self.clips[ci])).count();
+            let mut r2x = right;
+            if uncomp_vis > 0 && uncomp_vis < vis.len() {
+                let u_lbl = format!("Select new ({uncomp_vis})");
+                let uw = self.btn_w(c, &u_lbl, false);
+                if r2x - uw >= fx + 8.0 {
+                    r2x -= uw;
+                    self.btn_tip(c, r(r2x, y, uw, CTL), &u_lbl, None, false, false, Action::CompressSelectUncompressed, Some("Select visible clips not yet in output folder"));
+                    r2x -= 10.0;
+                }
+            }
+            if r2x > fx + 60.0 {
+                let limit_bytes = self.settings.discord_mb as u64 * 1_000_000;
+                let (sel_bytes, fast_n) = self.clips.iter().filter(|cl| self.compress_selected.contains(&cl.path)).fold((0u64, 0usize), |(b, f), cl| {
+                    (b + cl.bytes, f + usize::from(cl.bytes <= limit_bytes))
+                });
+                let sum_txt = if sel_n > 0 {
+                    if fast_n > 0 {
+                        format!("{sel_n} selected · {} · {fast_n} fast copy", size_name(sel_bytes))
+                    } else {
+                        format!("{sel_n} selected · {} raw", size_name(sel_bytes))
+                    }
+                } else {
+                    format!("{} shown · Shift+click for range", vis.len())
+                };
+                c.text(&sum_txt, r(fx, y, r2x - fx, CTL), 11.5, false, Al::R, SUB);
+            }
+            y += CTL + 10.0;
 
             // Destination folder info bar
             let dest = self.settings.effective_compressed_folder();
@@ -330,12 +492,17 @@ impl UiState {
 
             // Scrollable selection list of raw + cut clips
             let list_rect = r(left, y, full_w, (area.bottom() - y - PAD).max(80.0));
-            let vis = self.compress_visible_indices();
             if vis.is_empty() {
-                let empty_msg = match self.compress_filter {
-                    CompressFilter::All => "No clips yet — save a clip first",
-                    CompressFilter::Raw => "No raw clips yet",
-                    CompressFilter::Cut => "No cut clips yet — trim one in Editor",
+                let empty_msg = if self.compress_queued_only {
+                    "No clips queued — press Q in Viewer/Editor or click clips to queue"
+                } else if !self.compress_search.is_empty() || self.compress_fav_only || self.compress_game_filter.is_some() {
+                    "No matching clips"
+                } else {
+                    match self.compress_filter {
+                        CompressFilter::All => "No clips yet — save a clip first",
+                        CompressFilter::Raw => "No raw clips yet",
+                        CompressFilter::Cut => "No cut clips yet — trim one in Editor",
+                    }
                 };
                 c.text(empty_msg, list_rect, 14.0, false, Al::C, SUB);
                 return;
@@ -417,9 +584,18 @@ impl UiState {
                 c.fill(badge, 4.0, if kind == media::ClipKind::Cut { C(0x232d26, 1.0) } else { C(0x232323, 1.0) });
                 c.text(kind_lbl, badge, 10.5, true, Al::C, if kind == media::ClipKind::Cut { GREEN } else { SUB });
 
+                let mut sub_x = badge.right() + 8.0;
+                if self.is_already_compressed(&self.clips[ci]) {
+                    let cw = 72.0;
+                    let cbadge = r(sub_x, drow.y + 36.0, cw, 18.0);
+                    c.fill(cbadge, 4.0, C(0x1f2f24, 1.0));
+                    c.text("Compressed", cbadge, 10.0, true, Al::C, GREEN);
+                    sub_x = cbadge.right() + 8.0;
+                }
+
                 let dur_str = len.map_or_else(|| "—".into(), clock);
                 let sub = format!("{} · {}", dur_str, game.as_deref().unwrap_or(games::DESKTOP));
-                c.text(&sub, r(badge.right() + 8.0, drow.y + 35.0, (tw - kw - 8.0).max(40.0), 20.0), 12.0, false, Al::L, SUB);
+                c.text(&sub, r(sub_x, drow.y + 35.0, (drow.right() - meta_w - 28.0 - sub_x).max(40.0), 20.0), 12.0, false, Al::L, SUB);
             }
             for p in want_thumbs {
                 self.request_thumb(&p);
@@ -432,30 +608,7 @@ impl UiState {
 
         // ---- Active / Completed Compression Batch View ----
         let total = self.compress_jobs.len().max(1);
-        let mut done_n = 0usize;
-        let mut fail_n = 0usize;
-        let mut total_frac = 0.0f32;
-        let mut total_out_bytes = 0u64;
-        let mut active_speed = 0.0f32;
-        for j in &self.compress_jobs {
-            match &j.status {
-                JobStatus::Done { bytes, .. } => {
-                    done_n += 1;
-                    total_frac += 1.0;
-                    total_out_bytes += *bytes;
-                }
-                JobStatus::Failed(_) | JobStatus::Cancelled => {
-                    fail_n += 1;
-                    total_frac += 1.0;
-                }
-                JobStatus::Running { frac, speed_x, .. } => {
-                    total_frac += frac.clamp(0.0, 1.0);
-                    active_speed = *speed_x;
-                }
-                JobStatus::Pending => {}
-            }
-        }
-        let overall = (total_frac / total as f32).clamp(0.0, 1.0);
+        let (overall, done_n, fail_n, total_out_bytes, active_speed) = self.compress_overall_stats();
         let overall_pct = (overall * 100.0).round() as u32;
 
         // Total Progress Summary Card
@@ -556,6 +709,12 @@ impl UiState {
                     self.btn_tip(c, r(ax, ay, cw, CTL), clbl, Some(icons::BRAND_DISCORD), false, true, Action::CompressCopyAll, Some("Copy clip to clipboard"));
                     ax += cw + 8.0;
                 }
+            }
+            if fail_n > 0 {
+                let rlbl = format!("Retry failed ({fail_n})");
+                let rw = self.btn_w(c, &rlbl, true);
+                self.btn_tip(c, r(ax, ay, rw, CTL), &rlbl, Some(icons::REFRESH), false, done_n == 0, Action::CompressRetryFailed, Some("Retry only failed or cancelled clips"));
+                ax += rw + 8.0;
             }
             let back_lbl = "New batch";
             let bw = self.btn_w(c, back_lbl, false);

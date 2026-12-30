@@ -239,19 +239,24 @@ impl UiState {
             self.editor_sidebar_rect = side;
             c.fill(side, 10.0, WELL);
             c.ring(side.grow(-0.5), 9.5, wa(0.08), 1.0);
-            c.text("Clips", r(side.x + 12.0, side.y + 8.0, side.w - 40.0, 22.0), 13.0, true, Al::L, SUB);
-            c.text(&format!("{}", self.clips.len()), r(side.right() - 40.0, side.y + 8.0, 28.0, 22.0), 11.5, false, Al::R, DIM);
+            let clips = self.visible_clips();
+            let active_idx = clips.iter().position(|cl| cl.path == path);
+            let count_txt = match active_idx {
+                Some(i) => format!("{}/{}", i + 1, clips.len()),
+                None => format!("{}", clips.len()),
+            };
+            c.text("Clips", r(side.x + 12.0, side.y + 8.0, side.w - 64.0, 22.0), 13.0, true, Al::L, SUB);
+            c.text(&count_txt, r(side.right() - 62.0, side.y + 8.0, 50.0, 22.0), 11.5, false, Al::R, DIM);
 
             let list = r(side.x + 4.0, side.y + 34.0, side.w - 8.0, (side.h - 40.0).max(1.0));
             let row_h = 34.0;
-            let content_h = self.clips.len() as f32 * row_h;
+            let content_h = clips.len() as f32 * row_h;
             self.editor_sidebar_max = (content_h - list.h).max(0.0);
             self.editor_sidebar_target = self.editor_sidebar_target.clamp(0.0, self.editor_sidebar_max);
             self.editor_sidebar_scroll = self.editor_sidebar_scroll.clamp(0.0, self.editor_sidebar_max);
 
             c.set_clip(Some(list));
             self.hit_clip = Some(list);
-            let clips = self.clips.clone();
             let sb_w = if self.editor_sidebar_max > 1.0 { 14.0 } else { 0.0 };
             for (idx, cl) in clips.iter().enumerate() {
                 let y = list.y + idx as f32 * row_h - self.editor_sidebar_scroll;
@@ -260,6 +265,8 @@ impl UiState {
                 }
                 let row = r(list.x + 2.0, y + 1.0, (list.w - 4.0 - sb_w).max(1.0), row_h - 4.0);
                 let active = cl.path == path;
+                let queued = self.compress_selected.contains(&cl.path);
+                let is_cut = cl.kind == media::ClipKind::Cut;
                 let hov = self.hit(row, Action::EditClip(cl.path.clone()));
                 let down = self.is_pressed(row) && hov;
                 let rh = self.mo.on(("ed_row", idx), hov, 12.0);
@@ -273,11 +280,16 @@ impl UiState {
                     };
                     c.fill(row, 6.0, bg);
                 }
+                let mut text_x = row.x + 8.0;
+                if queued || is_cut {
+                    c.circle(text_x + 3.0, row.y + row.h * 0.5, 3.0, if queued { GREEN } else { AMBER });
+                    text_x += 10.0;
+                }
                 let dur_str = cl.len.map(clock).unwrap_or_default();
                 let dur_w = if dur_str.is_empty() { 0.0 } else { 38.0 };
                 c.text(
                     &cl.name(),
-                    r(row.x + 8.0, row.y, (row.w - 14.0 - dur_w).max(10.0), row.h),
+                    r(text_x, row.y, (row.right() - text_x - 6.0 - dur_w).max(10.0), row.h),
                     12.0,
                     active,
                     Al::L,
@@ -358,7 +370,7 @@ impl UiState {
 
         // ---------------------------------------------------------------- Row 1: Transport + Start/End Marking + Speed/Loop/Zoom
         let r1y = vid.bottom() + 10.0;
-        let compact = ew < 780.0;
+        let compact = ew < 940.0;
         let trimmed = self.trim_a > 0.01 || self.trim_b < dur - 0.01;
 
         // Right cluster of Row 1 (laid out right-to-left so we know exact boundary)
@@ -433,6 +445,28 @@ impl UiState {
         }
         self.btn_tip(
             c,
+            r(x, r1y, 30.0, CTL),
+            "",
+            Some(icons::PLAYER_SKIP_BACK_FILLED),
+            false,
+            false,
+            Action::PrevClip,
+            Some("Previous clip\tShift+N / Ctrl+Up"),
+        );
+        x += 34.0;
+        self.btn_tip(
+            c,
+            r(x, r1y, 30.0, CTL),
+            "",
+            Some(icons::PLAYER_SKIP_FORWARD_FILLED),
+            false,
+            false,
+            Action::NextClip,
+            Some("Next clip\tN / Ctrl+Down"),
+        );
+        x += 36.0;
+        self.btn_tip(
+            c,
             r(x, r1y, 36.0, CTL),
             "",
             Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }),
@@ -491,7 +525,7 @@ impl UiState {
                 c,
                 r(x, r1y, 32.0, CTL),
                 "",
-                Some(icons::PLAYER_SKIP_BACK_FILLED),
+                Some(icons::PLAYER_PLAY),
                 false,
                 false,
                 Action::PreviewTrim,
@@ -758,13 +792,18 @@ impl UiState {
 
         // Right-side export & audio buttons
         let mut rx = ex + ew;
-        let save_w = 102.0;
-        rx -= save_w;
-        self.btn_tip(c, r(rx, r2y, save_w, CTL), "Save new", Some(icons::SCISSORS), false, true, Action::CutSaveNew, Some("Save trimmed copy\tCtrl+S"));
-        let ow_w = 88.0;
+        let next_lbl = "Save & next";
+        let next_w = self.btn_w(c, next_lbl, true);
+        rx -= next_w;
+        self.btn_tip(c, r(rx, r2y, next_w, CTL), next_lbl, Some(icons::SCISSORS), false, true, Action::CutSaveAndNext, Some("Save cut in background & open next clip\tCtrl+Enter"));
+        let save_lbl = if compact { "Save" } else { "Save new" };
+        let save_w = self.btn_w(c, save_lbl, false);
+        rx -= save_w + 6.0;
+        self.btn_tip(c, r(rx, r2y, save_w, CTL), save_lbl, None, false, false, Action::CutSaveNew, Some("Save trimmed copy & stay here\tCtrl+S"));
+        let ow_w = if compact { 78.0 } else { 88.0 };
         rx -= ow_w + 6.0;
         self.btn_tip(c, r(rx, r2y, ow_w, CTL), "Overwrite", None, false, false, Action::CutOverwrite, Some("Replace original clip"));
-        let disc_w = if compact { 36.0 } else { 104.0 };
+        let disc_w = if compact { 34.0 } else { 96.0 };
         rx -= disc_w + 6.0;
         self.btn_tip(
             c,
@@ -776,8 +815,31 @@ impl UiState {
             Action::ShareDiscord(path.clone()),
             Some("Compress & copy for Discord"),
         );
+        let is_queued = self.compress_selected.contains(&path);
+        rx -= 34.0 + 6.0;
+        self.btn_tip(
+            c,
+            r(rx, r2y, 34.0, CTL),
+            "",
+            Some(icons::STACK_2),
+            is_queued,
+            false,
+            Action::QueueCompressToggle(path.clone()),
+            Some(if is_queued { "Remove from Compress queue\tQ" } else { "Queue for Batch Compress\tQ" }),
+        );
+        rx -= 34.0 + 6.0;
+        self.btn_tip(
+            c,
+            r(rx, r2y, 34.0, CTL),
+            "",
+            Some(icons::TRASH),
+            false,
+            false,
+            Action::DeleteClips(vec![path.clone()]),
+            Some("Move to Trash & open next\tDel"),
+        );
         let tlbl = if track_count >= 2 { format!("Tracks ({track_count})") } else { "Tracks".into() };
-        let tw = if compact { 36.0 } else { self.btn_w(c, &tlbl, true) };
+        let tw = if compact { 34.0 } else { self.btn_w(c, &tlbl, true) };
         let any_adj = (gain - 1.0).abs() > 0.02 || parts_present.iter().enumerate().any(|(i, &p)| p && (part_gains[i] - 1.0).abs() > 0.02);
         rx -= tw + 6.0;
         self.btn_tip(
@@ -887,7 +949,12 @@ impl UiState {
             ("Ctrl + Z / Shift+Z", "Undo / redo trim edit"),
             ("S", "Save native-res PNG screenshot"),
             ("Tab", "Toggle playback & sync stats"),
-            ("Ctrl + S", "Save trimmed copy"),
+            ("N / Shift+N", "Next / previous clip (also Ctrl+Down/Up)"),
+            ("Q", "Queue clip for Batch Compress"),
+            ("Del", "Delete clip & autoplay next"),
+            ("E", "Switch to Viewer at current frame"),
+            ("Ctrl + S", "Save trimmed copy (background)"),
+            ("Ctrl + Enter", "Save cut & open next clip"),
         ];
         let pw = 372.0;
         let row_h = 22.0;

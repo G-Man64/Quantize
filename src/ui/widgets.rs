@@ -39,6 +39,7 @@ pub(super) enum Menu {
     Sound,
     Mic,
     DiscordLimit,
+    CompressGame,
     /// The source of an own audio track.
     Track(usize),
 }
@@ -222,6 +223,13 @@ impl UiState {
             Menu::Sound => devices(&self.out_devs, &s.sound_device, Self::track_icon_for, Action::SetSoundDev),
             Menu::Mic => devices(&self.mic_devs, &s.mic_device, |_| icons::MICROPHONE, Action::SetMicDev),
             Menu::DiscordLimit => share::LIMITS.iter().map(|&(v, l)| item(l, None, s.discord_mb == v, Action::SetDiscordMb(v))).collect(),
+            Menu::CompressGame => {
+                let mut v = vec![item("All games", None, self.compress_game_filter.is_none(), Action::CompressGameFilter(None))];
+                v.extend(self.games_seen.iter().map(|g| {
+                    item(g, None, self.compress_game_filter.as_deref() == Some(g.as_str()), Action::CompressGameFilter(Some(g.clone())))
+                }));
+                v
+            }
             Menu::Track(i) => {
                 let now = s.track_devices.get(i).map_or("", |t| t.as_str());
                 let line = |spec: String| {

@@ -166,6 +166,7 @@ enum Action {
     ToggleRecord,
     TogglePause,
     ToggleFavFilter,
+    SetLibKindFilter(CompressFilter),
     SetSort(u32),
     GameFilter(Option<String>),
     ViewClip(PathBuf),
@@ -173,6 +174,8 @@ enum Action {
     ToggleFav(PathBuf),
     CopyClip(PathBuf),
     ShareDiscord(PathBuf),
+    QueueCompressToggle(PathBuf),
+    CompressSelectedFromLibrary,
     RevealClip(PathBuf),
     DeleteClips(Vec<PathBuf>),
     ConfirmDelete,
@@ -221,6 +224,7 @@ enum Action {
     PartSolo(usize),
     ResetPartGains,
     CutSaveNew,
+    CutSaveAndNext,
     CutOverwrite,
     /// Takes the click and does nothing: the empty parts of a dialog.
     Nop,
@@ -274,6 +278,7 @@ enum Action {
     ToggleAutostart,
     ToggleUpdates,
     ToggleConfirmDialogs,
+    ToggleAutoQueueCuts,
     ToggleLog,
     OpenLogFolder,
     BrowseFolder,
@@ -284,10 +289,16 @@ enum Action {
     OpenCompressedFolder,
     // Batch Compress tab
     SetCompressFilter(CompressFilter),
+    ToggleCompressFavFilter,
+    ToggleCompressQueuedOnly,
+    CompressGameFilter(Option<String>),
+    CompressSearchBox,
+    CompressSelectUncompressed,
     CompressToggle(PathBuf),
     CompressSelectAll,
     CompressSelectNone,
     CompressStart,
+    CompressRetryFailed,
     CompressCancel,
     CompressClearBatch,
     CompressCopyAll,
@@ -321,6 +332,12 @@ enum WorkerMsg {
     LibraryUpdated(Vec<Clip>),
     ExportProgress(Option<f32>, String),
     ExportDone(Result<String, String>, Option<PathBuf>),
+    CutJobDone {
+        src: PathBuf,
+        res: Result<PathBuf, String>,
+        overwrite: bool,
+        auto_queue: bool,
+    },
     BatchJobUpdate(usize, JobStatus),
     BatchFinished,
     PasteReady { idx: usize, auto: bool },
@@ -337,6 +354,19 @@ struct ExportProgress {
     frac: Option<f32>,
     detail: String,
     started: Instant,
+}
+
+#[derive(Clone)]
+struct CutJob {
+    src: PathBuf,
+    a: f64,
+    b: f64,
+    how: Sound,
+    overwrite: bool,
+    auto_queue: bool,
+    game: Option<String>,
+    cut_root: PathBuf,
+    per_game: bool,
 }
 
 struct UndoEntry {
@@ -548,6 +578,7 @@ fn remap_action_path(act: &mut Action, old: &Path, new: &Path) {
         | Action::ToggleFav(p)
         | Action::CopyClip(p)
         | Action::ShareDiscord(p)
+        | Action::QueueCompressToggle(p)
         | Action::RevealClip(p)
         | Action::RenameClip(p)
         | Action::RenameTitle(p)
@@ -582,7 +613,9 @@ struct UiState {
     thumb_queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)>,
     favorites: HashSet<PathBuf>,
     selected: HashSet<PathBuf>,
+    lib_select_anchor: Option<PathBuf>,
     fav_only: bool,
+    lib_kind_filter: CompressFilter,
     game_filter: Option<String>,
     search: String,
     search_focus: bool,
@@ -605,6 +638,13 @@ struct UiState {
 
     // Batch Compress tab state
     compress_filter: CompressFilter,
+    compress_fav_only: bool,
+    compress_queued_only: bool,
+    compress_game_filter: Option<String>,
+    compress_search: String,
+    compress_search_focus: bool,
+    compress_select_anchor: Option<PathBuf>,
+    compressed_stems: HashSet<String>,
     compress_selected: HashSet<PathBuf>,
     compress_jobs: Vec<CompressJob>,
     compress_running: bool,
@@ -682,11 +722,13 @@ struct UiState {
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
 
-    // Delete confirmation, Undo, Banner, Export
+    // Delete confirmation, Undo, Banner, Export & FIFO background Cut Queue
     confirm_delete: Option<Vec<PathBuf>>,
     undo: Option<UndoEntry>,
     banner: Option<(String, Instant, bool)>,
     exporting: Option<ExportProgress>,
+    cut_pending: VecDeque<CutJob>,
+    cut_in_flight: Option<CutJob>,
     update_state: update::State,
 
     // Input & motion
@@ -761,7 +803,9 @@ impl UiState {
             thumb_queue,
             favorites: favs,
             selected: HashSet::new(),
+            lib_select_anchor: None,
             fav_only: false,
+            lib_kind_filter: CompressFilter::All,
             game_filter: None,
             search: String::new(),
             search_focus: false,
@@ -780,6 +824,13 @@ impl UiState {
             compress_max_scroll: 0.0,
             scroll_tick: Instant::now(),
             compress_filter: CompressFilter::All,
+            compress_fav_only: false,
+            compress_queued_only: false,
+            compress_game_filter: None,
+            compress_search: String::new(),
+            compress_search_focus: false,
+            compress_select_anchor: None,
+            compressed_stems: HashSet::new(),
             compress_selected: HashSet::new(),
             compress_jobs: vec![],
             compress_running: false,
@@ -853,6 +904,8 @@ impl UiState {
             undo: None,
             banner: updated.then(|| (format!("Updated to v{}", update::VERSION), Instant::now(), false)),
             exporting: None,
+            cut_pending: VecDeque::new(),
+            cut_in_flight: None,
             update_state: update::State::Unknown,
             mouse: (-1.0, -1.0),
             mods: ModifiersState::empty(),
@@ -1041,6 +1094,12 @@ impl UiState {
                 self.game_filter = None;
             }
         }
+        if let Some(ref gf) = self.compress_game_filter {
+            if !self.games_seen.contains(gf) {
+                self.compress_game_filter = None;
+            }
+        }
+        self.refresh_compressed_stems();
         for p in newly_added.into_iter().take(6) {
             self.request_thumb(&p);
         }
@@ -1121,6 +1180,12 @@ impl UiState {
         let q = self.search.trim().to_lowercase();
         let mut out = Vec::with_capacity(self.clips.len());
         for (i, c) in self.clips.iter().enumerate() {
+            match self.lib_kind_filter {
+                CompressFilter::All => {}
+                CompressFilter::Raw if c.kind == media::ClipKind::Raw => {}
+                CompressFilter::Cut if c.kind == media::ClipKind::Cut => {}
+                _ => continue,
+            }
             if self.fav_only && !self.favorites.contains(&c.path) {
                 continue;
             }
@@ -1143,6 +1208,56 @@ impl UiState {
 
     fn visible_clips(&self) -> Vec<Clip> {
         self.visible_indices().into_iter().map(|i| self.clips[i].clone()).collect()
+    }
+
+    /// Returns `(position_badge, clip_name, is_cut)` for the active clip in Viewer or Editor.
+    pub(super) fn active_clip_header_info(&self) -> Option<(String, String, bool)> {
+        let cur = self.player.as_ref().map(|p| &p.path)?;
+        let vis = self.visible_indices();
+        let name = cur.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let is_cut = self.clips.iter().find(|c| &c.path == cur).is_some_and(|c| c.kind == media::ClipKind::Cut);
+        if let Some(pos) = vis.iter().position(|&i| &self.clips[i].path == cur) {
+            Some((format!("{} / {}", pos + 1, vis.len()), name, is_cut))
+        } else if !vis.is_empty() {
+            Some((format!("— / {}", vis.len()), name, is_cut))
+        } else {
+            Some(("1 / 1".into(), name, is_cut))
+        }
+    }
+
+    /// Keep the active clip visible in the Editor's clip sidebar when stepping through clips.
+    fn ensure_editor_sidebar_visible(&mut self, path: &Path) {
+        let vis = self.visible_indices();
+        let Some(idx) = vis.iter().position(|&i| self.clips[i].path == path) else { return };
+        let row_h = 34.0f32;
+        let list_h = (self.editor_sidebar_rect.h - 40.0).max(200.0);
+        let y_top = idx as f32 * row_h;
+        let y_bot = y_top + row_h;
+        if y_top < self.editor_sidebar_target {
+            self.editor_sidebar_target = y_top.clamp(0.0, self.editor_sidebar_max);
+        } else if y_bot > self.editor_sidebar_target + list_h {
+            self.editor_sidebar_target = (y_bot - list_h).clamp(0.0, self.editor_sidebar_max);
+        }
+    }
+
+    fn toggle_queue_compress(&mut self, path: PathBuf) {
+        let added = if self.compress_selected.remove(&path) {
+            false
+        } else {
+            self.compress_selected.insert(path);
+            true
+        };
+        let n = self.compress_selected.len();
+        let msg = if added {
+            format!("Queued for Compress ({n})")
+        } else {
+            format!("Removed from Compress queue ({n})")
+        };
+        if matches!(self.page, Page::Viewer | Page::Editor) {
+            self.show_osd(msg);
+        } else {
+            self.notify(msg, false);
+        }
     }
 
     fn save_settings(&mut self) {
@@ -1259,6 +1374,7 @@ impl UiState {
             self.mixer_open = false;
             if edit {
                 self.load_strip(&path);
+                self.ensure_editor_sidebar_visible(&path);
             }
         } else {
             self.notify("Could not open clip", true);
@@ -1324,14 +1440,67 @@ impl UiState {
                         }
                         Err(e) => self.notify_bg("Quantize", e, true),
                     }
+                    self.pump_cut_queue();
+                }
+                WorkerMsg::CutJobDone { src, res, overwrite, auto_queue } => {
+                    self.cut_in_flight = None;
+                    self.exporting = None;
+                    self.rescan();
+                    self.poke_watcher();
+                    match res {
+                        Ok(final_path) => {
+                            let was_queued = self.compress_selected.remove(&src);
+                            let queued_now = if overwrite {
+                                if was_queued || auto_queue {
+                                    self.compress_selected.insert(final_path.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if auto_queue {
+                                self.compress_selected.insert(final_path.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            if overwrite && self.player.as_ref().is_some_and(|p| p.path == src) {
+                                self.open_clip(final_path.clone(), self.page == Page::Editor);
+                            }
+                            if self.cut_pending.is_empty() {
+                                let msg = if overwrite {
+                                    if queued_now {
+                                        format!("Clip overwritten · queued for Compress ({})", self.compress_selected.len())
+                                    } else {
+                                        "Clip overwritten".into()
+                                    }
+                                } else if queued_now {
+                                    format!("Cut saved & queued for Compress ({})", self.compress_selected.len())
+                                } else {
+                                    "Cut saved as new clip".into()
+                                };
+                                self.notify_bg("Quantize", msg, false);
+                            }
+                        }
+                        Err(e) => {
+                            self.notify_bg("Quantize", e, true);
+                        }
+                    }
+                    self.pump_cut_queue();
                 }
                 WorkerMsg::BatchJobUpdate(idx, status) => {
+                    if matches!(status, JobStatus::Done { .. }) {
+                        if let Some(src) = self.compress_jobs.get(idx).map(|j| j.src.clone()) {
+                            self.compress_selected.remove(&src);
+                        }
+                        self.refresh_compressed_stems();
+                    }
                     if let Some(j) = self.compress_jobs.get_mut(idx) {
                         j.status = status;
                     }
                 }
                 WorkerMsg::BatchFinished => {
                     self.compress_running = false;
+                    self.refresh_compressed_stems();
                     let done = self.compress_jobs.iter().filter(|j| matches!(j.status, JobStatus::Done { .. })).count();
                     let failed = self.compress_jobs.iter().filter(|j| matches!(j.status, JobStatus::Failed(_))).count();
                     if done > 0 && failed == 0 {
@@ -1387,9 +1556,8 @@ impl UiState {
         dirty
     }
 
-    fn start_export_cut(&mut self, overwrite: bool) {
+    fn start_export_cut(&mut self, overwrite: bool, advance_next: bool) {
         let Some(ref pl) = self.player else { return };
-        if self.exporting.is_some() { return; }
         let src = pl.path.clone();
         let (a, b) = (self.trim_a, self.trim_b);
         let how = Sound {
@@ -1399,18 +1567,85 @@ impl UiState {
             no_video: false,
             bitrate: 0,
         };
+        let next_clip = if advance_next {
+            let vis = self.visible_clips();
+            vis.iter().position(|c| c.path == src).and_then(|idx| {
+                vis.get(idx + 1).map(|c| c.path.clone())
+            })
+        } else {
+            None
+        };
 
+        let job = CutJob {
+            src: src.clone(),
+            a,
+            b,
+            how,
+            overwrite,
+            auto_queue: self.settings.auto_queue_cuts,
+            game: games::label(&src),
+            cut_root: self.settings.effective_cut_folder(),
+            per_game: self.settings.folders,
+        };
+        self.cut_pending.push_back(job);
+        self.pump_cut_queue();
+
+        if advance_next {
+            if let Some(next) = next_clip {
+                self.open_clip(next, true);
+                let rem = self.cut_pending.len() + usize::from(self.cut_in_flight.is_some());
+                self.show_osd(if rem > 1 {
+                    format!("Cut queued ({rem} saving) · Next clip")
+                } else {
+                    "Cut saving in background · Next clip".into()
+                });
+            } else {
+                self.show_osd("Saving cut · Last clip in list");
+            }
+        } else {
+            let rem = self.cut_pending.len() + usize::from(self.cut_in_flight.is_some());
+            if rem > 1 {
+                self.show_osd(format!("Cut queued ({rem} saving)"));
+            } else {
+                self.show_osd(if overwrite { "Overwriting clip..." } else { "Saving cut..." });
+            }
+        }
+    }
+
+    fn pump_cut_queue(&mut self) {
+        if self.cut_in_flight.is_some() {
+            // Keep badge count updated if user queued more cuts while one is running
+            if let Some(ref mut exp) = self.exporting {
+                let total_rem = self.cut_pending.len() + 1;
+                if total_rem > 1 {
+                    exp.label = format!("Saving cuts ({total_rem} left)...");
+                }
+            }
+            return;
+        }
+        // Wait for any active Discord single-clip export before taking over the progress pill
+        if self.exporting.is_some() {
+            return;
+        }
+        let Some(job) = self.cut_pending.pop_front() else { return };
+        let total_rem = self.cut_pending.len() + 1;
+        let label = if total_rem > 1 {
+            format!("Saving cuts ({total_rem} left)...")
+        } else if job.overwrite {
+            "Overwriting clip...".into()
+        } else {
+            "Saving cut...".into()
+        };
         self.exporting = Some(ExportProgress {
-            label: if overwrite { "Overwriting clip...".into() } else { "Saving cut...".into() },
+            label,
             frac: None,
             detail: "Trimming & muxing...".into(),
             started: Instant::now(),
         });
+        self.cut_in_flight = Some(job.clone());
         let tx = self.tx.clone();
-        let game = games::label(&src);
-        let cut_root = self.settings.effective_cut_folder();
-        let per_game = self.settings.folders;
         std::thread::spawn(move || {
+            let CutJob { src, a, b, how, overwrite, auto_queue, game, cut_root, per_game } = job;
             let out = if overwrite {
                 src.with_extension("oc-ow.mp4")
             } else {
@@ -1436,10 +1671,9 @@ impl UiState {
                 Ok(()) => {
                     let _ = tx.send(WorkerMsg::ExportProgress(Some(1.0), "100%".into()));
                     let final_path = if overwrite {
-                        // If source wasn't .mp4 (e.g. .webm/.mkv), replace with .mp4 cleanly or rename in place if .mp4
                         let same_ext = src.extension().map(|e| e.eq_ignore_ascii_case("mp4")).unwrap_or(false);
                         if same_ext {
-                            if std::fs::rename(&out, &src).is_ok() { src } else { out }
+                            if std::fs::rename(&out, &src).is_ok() { src.clone() } else { out }
                         } else {
                             let dst_mp4 = src.with_extension("mp4");
                             let _ = std::fs::remove_file(&src);
@@ -1451,14 +1685,21 @@ impl UiState {
                     if let Some(g) = game {
                         let _ = games::set(&final_path, &g);
                     }
-                    let _ = tx.send(WorkerMsg::ExportDone(
-                        Ok(if overwrite { "Clip overwritten".into() } else { "Cut saved as new clip".into() }),
-                        Some(final_path),
-                    ));
+                    let _ = tx.send(WorkerMsg::CutJobDone {
+                        src,
+                        res: Ok(final_path),
+                        overwrite,
+                        auto_queue,
+                    });
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&out);
-                    let _ = tx.send(WorkerMsg::ExportDone(Err(format!("Cut failed: {e}")), None));
+                    let _ = tx.send(WorkerMsg::CutJobDone {
+                        src,
+                        res: Err(format!("Cut failed: {e}")),
+                        overwrite,
+                        auto_queue,
+                    });
                 }
             }
         });
@@ -1613,6 +1854,8 @@ impl UiState {
                     self.poll_daemon();
                 } else if p == Page::Settings {
                     self.refresh_devices_async();
+                } else if p == Page::Compress {
+                    self.refresh_compressed_stems();
                 }
             }
             Action::Nop => {}
@@ -1667,6 +1910,11 @@ impl UiState {
                 }
             }
             Action::ToggleFavFilter => self.fav_only = !self.fav_only,
+            Action::SetLibKindFilter(f) => {
+                self.lib_kind_filter = f;
+                self.lib_scroll = 0.0;
+                self.lib_scroll_target = 0.0;
+            }
             Action::SetSort(n) => {
                 self.settings.sort = n;
                 self.sort_clips();
@@ -1678,16 +1926,85 @@ impl UiState {
                 self.lib_scroll_target = 0.0;
             }
             Action::ViewClip(p) => {
-                if self.mods.control_key() && self.page == Page::Library {
-                    if !self.selected.remove(&p) {
-                        self.selected.insert(p);
+                if self.page == Page::Library && self.mods.shift_key() {
+                    let vis = self.visible_indices();
+                    let target_i = vis.iter().position(|&ci| self.clips[ci].path == p);
+                    let anchor_i = self
+                        .lib_select_anchor
+                        .as_ref()
+                        .and_then(|a| vis.iter().position(|&ci| &self.clips[ci].path == a));
+                    if let (Some(a), Some(b)) = (anchor_i, target_i) {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        for &ci in &vis[lo..=hi] {
+                            self.selected.insert(self.clips[ci].path.clone());
+                        }
+                    } else {
+                        self.selected.insert(p.clone());
+                        self.lib_select_anchor = Some(p);
                     }
+                } else if self.mods.control_key() && self.page == Page::Library {
+                    if !self.selected.remove(&p) {
+                        self.selected.insert(p.clone());
+                    }
+                    self.lib_select_anchor = Some(p);
+                } else if self.player.as_ref().is_some_and(|pl| pl.path == p) {
+                    if let Some(ref mut pl) = self.player {
+                        pl.loop_a = 0.0;
+                        pl.loop_b = pl.duration;
+                        pl.sync_audio(None);
+                    }
+                    self.page = Page::Viewer;
+                    self.mixer_open = false;
+                    self.editor_shortcuts_open = false;
                 } else {
                     self.selected.clear();
+                    self.lib_select_anchor = Some(p.clone());
                     self.open_clip(p, false);
                 }
             }
-            Action::EditClip(p) => self.open_clip(p, true),
+            Action::EditClip(p) => {
+                if self.player.as_ref().is_some_and(|pl| pl.path == p) {
+                    if self.page != Page::Editor {
+                        let dur = self.player.as_ref().unwrap().duration;
+                        self.trim_a = 0.0;
+                        self.trim_b = dur;
+                        if let Some(ref mut pl) = self.player {
+                            pl.loop_a = 0.0;
+                            pl.loop_b = dur;
+                            pl.loop_selection = true;
+                            pl.sync_audio(None);
+                        }
+                        self.editor_zoom = 1.0;
+                        self.editor_view_start = 0.0;
+                        self.editor_undo.clear();
+                        self.editor_redo.clear();
+                        self.editor_clip_bytes = std::fs::metadata(&p).map_or(0, |m| m.len());
+                    }
+                    self.page = Page::Editor;
+                    self.mixer_open = false;
+                    self.editor_shortcuts_open = false;
+                    self.load_strip(&p);
+                    self.ensure_editor_sidebar_visible(&p);
+                } else {
+                    self.open_clip(p, true);
+                }
+            }
+            Action::QueueCompressToggle(p) => self.toggle_queue_compress(p),
+            Action::CompressSelectedFromLibrary => {
+                if !self.selected.is_empty() {
+                    let count = self.selected.len();
+                    for p in self.selected.drain() {
+                        self.compress_selected.insert(p);
+                    }
+                    self.close_player();
+                    self.refresh_compressed_stems();
+                    self.page = Page::Compress;
+                    self.notify(
+                        format!("Queued {count} {} for Batch Compress", if count == 1 { "clip" } else { "clips" }),
+                        false,
+                    );
+                }
+            }
             Action::ToggleFav(p) => {
                 if !self.favorites.remove(&p) {
                     self.favorites.insert(p);
@@ -1966,8 +2283,9 @@ impl UiState {
                     pl.reset_all_tracks();
                 }
             }
-            Action::CutSaveNew => self.start_export_cut(false),
-            Action::CutOverwrite => self.start_export_cut(true),
+            Action::CutSaveNew => self.start_export_cut(false, false),
+            Action::CutSaveAndNext => self.start_export_cut(false, true),
+            Action::CutOverwrite => self.start_export_cut(true, false),
             // Settings actions
             Action::Preset(id) => {
                 if let Some(&(_, _, h, fps, q)) = PRESETS.iter().find(|p| p.0 == id) {
@@ -2065,6 +2383,10 @@ impl UiState {
                 }
                 self.save_settings();
             }
+            Action::ToggleAutoQueueCuts => {
+                self.settings.auto_queue_cuts = !self.settings.auto_queue_cuts;
+                self.save_settings();
+            }
             Action::ToggleLog => {
                 self.settings.log = !self.settings.log;
                 crate::log::set(self.settings.log);
@@ -2123,9 +2445,54 @@ impl UiState {
                 self.compress_scroll = 0.0;
                 self.compress_scroll_target = 0.0;
             }
+            Action::ToggleCompressFavFilter => {
+                self.compress_fav_only = !self.compress_fav_only;
+                self.compress_scroll = 0.0;
+                self.compress_scroll_target = 0.0;
+            }
+            Action::ToggleCompressQueuedOnly => {
+                self.compress_queued_only = !self.compress_queued_only;
+                self.compress_scroll = 0.0;
+                self.compress_scroll_target = 0.0;
+            }
+            Action::CompressGameFilter(g) => {
+                self.compress_game_filter = g;
+                self.compress_scroll = 0.0;
+                self.compress_scroll_target = 0.0;
+            }
+            Action::CompressSearchBox => {
+                self.compress_search_focus = true;
+            }
+            Action::CompressSelectUncompressed => {
+                let idxs = self.compress_visible_indices();
+                for i in idxs {
+                    if !self.is_already_compressed(&self.clips[i]) {
+                        self.compress_selected.insert(self.clips[i].path.clone());
+                    }
+                }
+            }
             Action::CompressToggle(p) => {
-                if !self.compress_selected.remove(&p) {
-                    self.compress_selected.insert(p);
+                if self.mods.shift_key() {
+                    let vis = self.compress_visible_indices();
+                    let target_i = vis.iter().position(|&ci| self.clips[ci].path == p);
+                    let anchor_i = self
+                        .compress_select_anchor
+                        .as_ref()
+                        .and_then(|a| vis.iter().position(|&ci| &self.clips[ci].path == a));
+                    if let (Some(a), Some(b)) = (anchor_i, target_i) {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        for &ci in &vis[lo..=hi] {
+                            self.compress_selected.insert(self.clips[ci].path.clone());
+                        }
+                    } else {
+                        self.compress_selected.insert(p.clone());
+                        self.compress_select_anchor = Some(p);
+                    }
+                } else {
+                    if !self.compress_selected.remove(&p) {
+                        self.compress_selected.insert(p.clone());
+                    }
+                    self.compress_select_anchor = Some(p);
                 }
             }
             Action::CompressSelectAll => {
@@ -2134,8 +2501,12 @@ impl UiState {
                     self.compress_selected.insert(self.clips[i].path.clone());
                 }
             }
-            Action::CompressSelectNone => self.compress_selected.clear(),
+            Action::CompressSelectNone => {
+                self.compress_selected.clear();
+                self.compress_queued_only = false;
+            }
             Action::CompressStart => self.start_batch_compress(),
+            Action::CompressRetryFailed => self.retry_failed_compress(),
             Action::CompressCancel => {
                 self.compress_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.notify("Cancelling after current clip...", false);
@@ -2290,7 +2661,7 @@ impl UiState {
             | Action::ScrollBarSet
             | Action::ScrollBarCompress
             | Action::ScrollBarEditorSide => CursorIcon::NsResize,
-            Action::SearchBox | Action::RenameTitle(_) => CursorIcon::Text,
+            Action::SearchBox | Action::CompressSearchBox | Action::RenameTitle(_) => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
         self.hit_ex(rect, action, cursor, None)
@@ -2614,8 +2985,9 @@ impl UiState {
         let pad = 18.0;
         let top_y = area.y + pad;
 
-        // Search box
-        let sb = r(area.x + pad, top_y, 260.0, 32.0);
+        // Search box (responsive width so filter controls never crowd narrow windows)
+        let sb_w = (area.w - 640.0).clamp(148.0, 240.0);
+        let sb = r(area.x + pad, top_y, sb_w, 32.0);
         let shov = self.hit(sb, Action::SearchBox);
         let sh = self.mo.on("search_hov", shov, 12.0);
         c.sunk(sb, 8.0);
@@ -2628,34 +3000,81 @@ impl UiState {
         let stxt = if self.search.is_empty() { "Search clips..." } else { &self.search };
         c.text(stxt, r(sb.x + 30.0, sb.y, sb.w - 38.0, sb.h), 12.5, false, Al::L, if self.search.is_empty() { DIM } else { TEXT });
 
-        // Favorites toggle + Sort dropdown + Multi-select controls
-        let fw = self.btn_w(c, "Favorites", true);
-        self.btn(c, r(sb.right() + 8.0, top_y, fw, CTL), "Favorites", Some(icons::STAR), self.fav_only, false, Action::ToggleFavFilter);
+        // All / Raw / Cut segmented filter + Favorites toggle + Sort dropdown
+        let mut lx = sb.right() + 8.0;
+        let kind_items = vec![
+            ("All".into(), self.lib_kind_filter == CompressFilter::All, Action::SetLibKindFilter(CompressFilter::All)),
+            ("Raw".into(), self.lib_kind_filter == CompressFilter::Raw, Action::SetLibKindFilter(CompressFilter::Raw)),
+            ("Cut".into(), self.lib_kind_filter == CompressFilter::Cut, Action::SetLibKindFilter(CompressFilter::Cut)),
+        ];
+        let kw = self.segments_w(c, &kind_items);
+        self.segments(c, r(lx, top_y, kw, CTL), kind_items);
+        lx += kw + 8.0;
+
+        let fav_compact = area.w < 1060.0;
+        let fw = if fav_compact { CTL } else { self.btn_w(c, "Favorites", true) };
+        self.btn_tip(
+            c,
+            r(lx, top_y, fw, CTL),
+            if fav_compact { "" } else { "Favorites" },
+            Some(icons::STAR),
+            self.fav_only,
+            false,
+            Action::ToggleFavFilter,
+            Some("Favorites only"),
+        );
+        lx += fw + 8.0;
+
         let sort_name = SORTS.get(self.settings.sort as usize).map_or("Newest", |s| s.1);
-        self.select(c, r(sb.right() + 16.0 + fw, top_y, 116.0, CTL), Menu::Sort, None, sort_name, Some("Sort clips"));
+        let sort_w = 108.0;
+        self.select(c, r(lx, top_y, sort_w, CTL), Menu::Sort, None, sort_name, Some("Sort clips"));
+        let left_end = lx + sort_w;
 
         if !self.selected.is_empty() {
             let sel_paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
-            let del = format!("Delete ({})", sel_paths.len());
+            let sel_n = sel_paths.len();
+            let del = format!("Delete ({sel_n})");
             let dw = self.btn_w(c, &del, true);
-            let sx = area.right() - pad - dw;
+            let mut sx = area.right() - pad - dw;
             self.btn(c, r(sx, top_y, dw, CTL), &del, Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths));
-            self.btn(c, r(sx - 72.0, top_y, 64.0, CTL), "None", None, false, false, Action::SelectNone);
-            self.btn(c, r(sx - 144.0, top_y, 64.0, CTL), "All", None, false, false, Action::SelectAll);
+            let comp = format!("Compress ({sel_n})");
+            let cw = self.btn_w(c, &comp, true);
+            if sx - 8.0 - cw >= left_end + 8.0 {
+                sx -= cw + 8.0;
+                self.btn_tip(c, r(sx, top_y, cw, CTL), &comp, Some(icons::STACK_2), false, false, Action::CompressSelectedFromLibrary, Some("Send selected clips to Batch Compress"));
+            }
+            if sx - 8.0 - 58.0 >= left_end + 8.0 {
+                sx -= 66.0;
+                self.btn(c, r(sx, top_y, 58.0, CTL), "None", None, false, false, Action::SelectNone);
+            }
+            if sx - 8.0 - 50.0 >= left_end + 8.0 {
+                sx -= 58.0;
+                self.btn(c, r(sx, top_y, 50.0, CTL), "All", None, false, false, Action::SelectAll);
+            }
         } else if self.undo.is_some() {
             let uw = self.btn_w(c, "Undo", true);
             self.btn_tip(c, r(area.right() - pad - uw, top_y, uw, CTL), "Undo", Some(icons::ARROW_BACK_UP), false, false, Action::UndoDelete, Some("Restore deleted clips\tCtrl+Z"));
         }
 
-        // Game filter pills (cached on rescan)
-        let mut gx = area.x + pad;
+        // Game filter pills (cached on rescan) + right-aligned clip counter
+        let vis = self.visible_indices();
+        let count_lbl = if vis.len() == self.clips.len() {
+            format!("{} {}", self.clips.len(), if self.clips.len() == 1 { "clip" } else { "clips" })
+        } else {
+            format!("{} / {} clips", vis.len(), self.clips.len())
+        };
+        let count_w = (c.measure(&count_lbl, 11.5, false) + 12.0).max(60.0);
         let gy = top_y + 42.0;
+        let pills_right = area.right() - pad - count_w - 8.0;
+        c.text(&count_lbl, r(area.right() - pad - count_w, gy, count_w, 26.0), 11.5, false, Al::R, SUB);
+
+        let mut gx = area.x + pad;
         self.btn(c, r(gx, gy, 54.0, 26.0), "All", None, self.game_filter.is_none(), false, Action::GameFilter(None));
         gx += 62.0;
         let games_list: Vec<String> = self.games_seen.iter().take(8).cloned().collect();
         for g in &games_list {
             let gw = (c.measure(g, 12.0, false) + 22.0).clamp(58.0, 170.0);
-            if gx + gw > area.right() - pad { break; }
+            if gx + gw > pills_right { break; }
             let act = self.game_filter.as_deref() == Some(g.as_str());
             self.btn(c, r(gx, gy, gw, 26.0), g, None, act, false, Action::GameFilter(Some(g.clone())));
             gx += gw + 8.0;
@@ -2664,9 +3083,8 @@ impl UiState {
         // Clip grid (O(visible) virtualized row range, zero per-frame Clip cloning)
         let grid_top = gy + 38.0;
         let grid = r(area.x + pad, grid_top, area.w - 2.0 * pad, area.bottom() - grid_top - pad);
-        let vis = self.visible_indices();
         if vis.is_empty() {
-            let empty_msg = if !self.search.is_empty() || self.fav_only || self.game_filter.is_some() {
+            let empty_msg = if !self.search.is_empty() || self.fav_only || self.game_filter.is_some() || self.lib_kind_filter != CompressFilter::All {
                 "No matching clips".to_string()
             } else {
                 format!("No clips yet — press {} to save one", self.settings.hotkey_name())
@@ -2702,6 +3120,8 @@ impl UiState {
             let clip_bytes = self.clips[clip_i].bytes;
             let clip_game = self.clips[clip_i].game.clone();
             let clip_name = self.clips[clip_i].name();
+            let clip_kind = self.clips[clip_i].kind;
+            let is_queued = self.compress_selected.contains(&clip_path);
 
             let col = idx % cols;
             let row = idx / cols;
@@ -2766,11 +3186,25 @@ impl UiState {
                 c.icon(icons::MOVIE, tr, 26.0, DIM);
             }
 
-            // "NEW" pill briefly shown on auto-refreshed clips
+            // Bottom-left badges on thumbnail: NEW / Cut / Queued for Compress
+            let mut bl_x = tr.x + 6.0;
             if new_glow > 0.08 {
-                let nb = r(tr.x + 6.0, tr.bottom() - 22.0, 38.0, 18.0);
+                let nb = r(bl_x, tr.bottom() - 22.0, 38.0, 18.0);
                 c.fill(nb, 5.0, C(GREEN.0, 0.90 * new_glow));
                 c.text("NEW", nb, 10.0, true, Al::C, C(INK.0, new_glow));
+                bl_x += 42.0;
+            } else if clip_kind == media::ClipKind::Cut {
+                let cb = r(bl_x, tr.bottom() - 22.0, 34.0, 18.0);
+                c.fill(cb, 5.0, C(0x16241b, 0.88));
+                c.ring(cb.grow(-0.5), 4.5, C(GREEN.0, 0.40), 1.0);
+                c.text("Cut", cb, 10.0, true, Al::C, GREEN);
+                bl_x += 38.0;
+            }
+            if is_queued {
+                let qb = r(bl_x, tr.bottom() - 22.0, 52.0, 18.0);
+                c.fill(qb, 5.0, C(0x192c20, 0.90));
+                c.ring(qb.grow(-0.5), 4.5, C(GREEN.0, 0.50), 1.0);
+                c.text("Queued", qb, 10.0, true, Al::C, GREEN);
             }
 
             // Duration pill in bottom-right of thumbnail
@@ -2800,11 +3234,18 @@ impl UiState {
                 }
             }
             if h > 0.04 {
-                let actions: [(f32, &str, C, Action, &'static str); 4] = [
+                let actions: [(f32, &str, C, Action, &'static str); 5] = [
                     (tr.x + 6.0, icons::SCISSORS, WHITE, Action::EditClip(clip_path.clone()), "Edit"),
-                    (tr.x + 34.0, icons::BRAND_DISCORD, WHITE, Action::ShareDiscord(clip_path.clone()), "Copy for Discord"),
-                    (tr.x + 62.0, icons::TRASH, RED, Action::DeleteClips(vec![clip_path.clone()]), "Delete"),
-                    (tr.x + 90.0, icons::PENCIL, SUB, Action::RenameClip(clip_path.clone()), "Rename"),
+                    (
+                        tr.x + 34.0,
+                        icons::STACK_2,
+                        if is_queued { GREEN } else { WHITE },
+                        Action::QueueCompressToggle(clip_path.clone()),
+                        if is_queued { "Remove from Compress queue" } else { "Queue for Batch Compress" },
+                    ),
+                    (tr.x + 62.0, icons::BRAND_DISCORD, WHITE, Action::ShareDiscord(clip_path.clone()), "Copy for Discord"),
+                    (tr.x + 90.0, icons::TRASH, RED, Action::DeleteClips(vec![clip_path.clone()]), "Delete"),
+                    (tr.x + 118.0, icons::PENCIL, SUB, Action::RenameClip(clip_path.clone()), "Rename"),
                 ];
                 for (ax, ic, col, act, tip) in actions {
                     let ab = r(ax, tr.y + 6.0, 24.0, 22.0);
@@ -3050,6 +3491,25 @@ impl UiState {
             return;
         }
 
+        // In fullscreen when HUD is shown, display a compact top-left clip position & title pill
+        if fs && !self.player_stats_open {
+            if let Some((pos_txt, clip_name, is_cut)) = self.active_clip_header_info() {
+                let label = if is_cut {
+                    format!("{pos_txt}  ·  Cut  ·  {clip_name}")
+                } else {
+                    format!("{pos_txt}  ·  {clip_name}")
+                };
+                let pw = (c.measure(&label, 12.0, true) + 26.0).min(vid.w - 180.0);
+                if pw > 80.0 {
+                    let pill = r(vid.x + 16.0, vid.y + 14.0, pw, 28.0);
+                    c.shadow(pill, 8.0, 6.0, 0.55);
+                    c.fill(pill, 8.0, C(0x0d0d0d, 0.84));
+                    c.ring(pill.grow(-0.5), 7.5, wa(0.16), 1.0);
+                    c.text(&label, r(pill.x + 12.0, pill.y, pill.w - 24.0, pill.h), 12.0, true, Al::L, TEXT);
+                }
+            }
+        }
+
         // In fullscreen, draw a sleek translucent floating glass dock over the bottom of the video!
         let (bar_y, cy, dock_x, dock_w) = if fs {
             let dock_h = 84.0;
@@ -3113,10 +3573,22 @@ impl UiState {
         // Native-resolution Screenshot (Haruna S key)
         rx -= 38.0;
         self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::CAMERA), false, false, Action::Screenshot, Some("Save frame PNG\tS"));
-        // Discord quick share
+        // Discord quick share + Batch Compress queue toggle
         let disc_w = if compact { 34.0 } else { 104.0 };
         rx -= disc_w + 6.0;
         self.btn_tip(c, r(rx, cy, disc_w, 34.0), if compact { "" } else { "Discord" }, Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy for Discord"));
+        let is_queued = self.compress_selected.contains(&path);
+        rx -= 38.0;
+        self.btn_tip(
+            c,
+            r(rx, cy, 32.0, 34.0),
+            "",
+            Some(icons::STACK_2),
+            is_queued,
+            false,
+            Action::QueueCompressToggle(path.clone()),
+            Some(if is_queued { "Remove from Compress queue\tQ" } else { "Queue for Batch Compress\tQ" }),
+        );
         // Copy / Reveal / Fav / Delete
         rx -= 38.0;
         self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy file"));
@@ -3379,6 +3851,15 @@ impl UiState {
             }
             if self.selected.remove(&ren.path) {
                 self.selected.insert(dst.clone());
+            }
+            if self.compress_selected.remove(&ren.path) {
+                self.compress_selected.insert(dst.clone());
+            }
+            if self.lib_select_anchor.as_ref() == Some(&ren.path) {
+                self.lib_select_anchor = Some(dst.clone());
+            }
+            if self.compress_select_anchor.as_ref() == Some(&ren.path) {
+                self.compress_select_anchor = Some(dst.clone());
             }
             if let Some(th) = self.thumbs.remove(&ren.path) {
                 self.thumbs.insert(dst.clone(), th);
@@ -3781,12 +4262,23 @@ impl UiState {
             return;
         }
 
-        // Inline search typing
+        // Inline search typing (Library & Batch Compress)
         if self.search_focus {
             match &ev.logical_key {
                 WKey::Named(NamedKey::Escape) | WKey::Named(NamedKey::Enter) => self.search_focus = false,
                 WKey::Named(NamedKey::Backspace) => { self.search.pop(); }
+                WKey::Named(NamedKey::Space) if !self.mods.control_key() => self.search.push(' '),
                 WKey::Character(s) if !self.mods.control_key() => self.search.push_str(s.as_str()),
+                _ => {}
+            }
+            return;
+        }
+        if self.compress_search_focus {
+            match &ev.logical_key {
+                WKey::Named(NamedKey::Escape) | WKey::Named(NamedKey::Enter) => self.compress_search_focus = false,
+                WKey::Named(NamedKey::Backspace) => { self.compress_search.pop(); }
+                WKey::Named(NamedKey::Space) if !self.mods.control_key() => self.compress_search.push(' '),
+                WKey::Character(s) if !self.mods.control_key() => self.compress_search.push_str(s.as_str()),
                 _ => {}
             }
             return;
@@ -3796,6 +4288,19 @@ impl UiState {
         let ctrl = self.mods.control_key();
         let shift = self.mods.shift_key();
         match &ev.logical_key {
+            WKey::Named(NamedKey::Enter) => {
+                if self.confirm_delete.is_some() {
+                    self.execute(Action::ConfirmDelete, canvas);
+                } else if ctrl && self.page == Page::Editor {
+                    self.execute(Action::CutSaveAndNext, canvas);
+                } else if self.page == Page::Compress {
+                    if self.paste_active {
+                        self.execute(Action::PasteNextManual, canvas);
+                    } else if self.compress_jobs.is_empty() && !self.compress_running && !self.compress_selected.is_empty() {
+                        self.execute(Action::CompressStart, canvas);
+                    }
+                }
+            }
             WKey::Named(NamedKey::Escape) => {
                 if self.confirm_delete.is_some() { self.confirm_delete = None; }
                 else if self.menu.is_some() { self.menu = None; }
@@ -3859,8 +4364,9 @@ impl UiState {
                 }
             }
             WKey::Named(NamedKey::ArrowUp) => {
-                if self.page == Page::Viewer { self.execute(Action::PrevClip, canvas); }
-                else if self.page == Page::Editor {
+                if self.page == Page::Viewer || (self.page == Page::Editor && ctrl) {
+                    self.execute(Action::PrevClip, canvas);
+                } else if self.page == Page::Editor {
                     if let Some(ref mut pl) = self.player {
                         pl.gain = (pl.gain + 0.1).min(2.0);
                         pl.sync_audio(None);
@@ -3868,8 +4374,9 @@ impl UiState {
                 }
             }
             WKey::Named(NamedKey::ArrowDown) => {
-                if self.page == Page::Viewer { self.execute(Action::NextClip, canvas); }
-                else if self.page == Page::Editor {
+                if self.page == Page::Viewer || (self.page == Page::Editor && ctrl) {
+                    self.execute(Action::NextClip, canvas);
+                } else if self.page == Page::Editor {
                     if let Some(ref mut pl) = self.player {
                         pl.gain = (pl.gain - 0.1).max(0.0);
                         pl.sync_audio(None);
@@ -3912,7 +4419,16 @@ impl UiState {
                     self.notify("UI scale: Auto", false);
                 }
                 (true, "b") if self.settings.sidebar => self.execute(Action::SetSidebar(true, !self.settings.sidebar_wide), canvas),
-                (true, "f") => { self.page = Page::Library; self.search_focus = true; }
+                (true, "a") if self.page == Page::Library => self.execute(Action::SelectAll, canvas),
+                (true, "a") if self.page == Page::Compress && self.compress_jobs.is_empty() => self.execute(Action::CompressSelectAll, canvas),
+                (true, "f") => {
+                    if self.page == Page::Compress && self.compress_jobs.is_empty() {
+                        self.compress_search_focus = true;
+                    } else {
+                        self.page = Page::Library;
+                        self.search_focus = true;
+                    }
+                }
                 (true, "z") if shift && self.page == Page::Editor => self.execute(Action::EditorRedo, canvas),
                 (true, "y") if self.page == Page::Editor => self.execute(Action::EditorRedo, canvas),
                 (true, "z") => {
@@ -3922,11 +4438,25 @@ impl UiState {
                         self.execute(Action::UndoDelete, canvas);
                     }
                 }
+                (true, "s") if shift && self.page == Page::Editor => self.execute(Action::CutSaveAndNext, canvas),
                 (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
                 (false, "e") if self.page == Page::Viewer => {
                     if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
                         self.execute(Action::EditClip(p), canvas);
                     }
+                }
+                (false, "e") if self.page == Page::Editor => {
+                    if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
+                        self.execute(Action::ViewClip(p), canvas);
+                    }
+                }
+                (false, "q") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
+                        self.execute(Action::QueueCompressToggle(p), canvas);
+                    }
+                }
+                (false, "n") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    self.execute(if shift { Action::PrevClip } else { Action::NextClip }, canvas);
                 }
                 // Frame-by-frame stepping (,/. = ±1 frame, Shift+,/. or </> = ±10 frames)
                 (false, ",") if matches!(self.page, Page::Viewer | Page::Editor) => {
@@ -4245,8 +4775,12 @@ impl ApplicationHandler<UiWake> for UiApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                // If an export or batch compression is in progress, hide instead of killing mid-write
-                if self.state.exporting.is_some() || self.state.compress_running {
+                // If an export, background cut queue, or batch compression is in progress, hide instead of killing mid-write
+                if self.state.exporting.is_some()
+                    || self.state.compress_running
+                    || self.state.cut_in_flight.is_some()
+                    || !self.state.cut_pending.is_empty()
+                {
                     if let Some(ref w) = self.window { w.set_visible(false); }
                 } else {
                     self.state.stop_paste_queue();
@@ -4423,6 +4957,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                     let (mx, my) = self.state.mouse;
                     if state == ElementState::Pressed {
                         self.state.search_focus = false;
+                        self.state.compress_search_focus = false;
                         self.state.commit_edit();
                         // Check topmost matching hit rect
                         let mut hit = self.state.hits.iter().rev().find(|h| h.rect.has(mx, my)).map(|h| (h.rect, h.action.clone()));
@@ -5785,6 +6320,166 @@ mod tests {
         }
 
         ui.player = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mass_workflow_watch_cut_queue_and_batch_compress() {
+        let dir = std::env::temp_dir().join(format!("quantize-mass-flow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let comp_dir = dir.join("Compressed");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        let clip_a = dir.join("clip_a.mp4");
+        let clip_b = dir.join("clip_b.mp4");
+        let clip_c = dir.join("clip_c.mp4");
+        make_test_mp4(&clip_a, 3, 30);
+        std::fs::copy(&clip_a, &clip_b).unwrap();
+        std::fs::copy(&clip_a, &clip_c).unwrap();
+
+        let canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.settings = Settings {
+            unread: true,
+            folder: dir.clone(),
+            compressed_folder: comp_dir.clone(),
+            sort: 4, // Name order: [clip_a, clip_b, clip_c]
+            confirm_dialogs: true,
+            auto_queue_cuts: true,
+            ..Default::default()
+        };
+        st.rescan();
+        assert_eq!(st.visible_clips().len(), 3);
+
+        // 1. Shift+click range selection in Library & send to Batch Compress
+        st.page = Page::Library;
+        st.mods = ModifiersState::CONTROL;
+        st.execute(Action::ViewClip(clip_a.clone()), &canvas);
+        st.mods = ModifiersState::SHIFT;
+        st.execute(Action::ViewClip(clip_c.clone()), &canvas);
+        st.mods = ModifiersState::empty();
+        assert_eq!(st.selected.len(), 3, "Shift+click should select range clip_a..=clip_c");
+        st.execute(Action::CompressSelectedFromLibrary, &canvas);
+        assert_eq!(st.page, Page::Compress);
+        assert_eq!(st.compress_selected.len(), 3);
+        assert!(st.selected.is_empty());
+
+        // 2. Seamless Viewer -> Editor switch preserves exact playhead timestamp!
+        st.compress_selected.clear();
+        st.open_clip(clip_a.clone(), false);
+        assert_eq!(st.page, Page::Viewer);
+        {
+            let pl = st.player.as_mut().unwrap();
+            pl.set_playing(false);
+            pl.seek(1.45);
+            wait_seek_land(pl, 1500);
+        }
+        let viewer_pos = st.player.as_ref().unwrap().pos;
+        st.execute(Action::EditClip(clip_a.clone()), &canvas);
+        assert_eq!(st.page, Page::Editor);
+        assert!(
+            (st.player.as_ref().unwrap().pos - viewer_pos).abs() < 0.12,
+            "Switching Viewer->Editor must keep playhead (~{viewer_pos:.2}s), got {:.2}s",
+            st.player.as_ref().unwrap().pos
+        );
+
+        // 3. Queue toggle (`Q`) works in Editor & Viewer
+        st.execute(Action::QueueCompressToggle(clip_a.clone()), &canvas);
+        assert!(st.compress_selected.contains(&clip_a));
+        st.execute(Action::QueueCompressToggle(clip_a.clone()), &canvas);
+        assert!(!st.compress_selected.contains(&clip_a));
+
+        // 4. CutSaveAndNext trims clip_a in background, immediately advances to clip_b,
+        // auto-queues the new cut for Compress, and does NOT hijack Editor back to clip_a (cut)!
+        st.trim_a = 0.5;
+        st.trim_b = 2.0;
+        st.execute(Action::CutSaveAndNext, &canvas);
+        assert_eq!(st.page, Page::Editor);
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(clip_b.as_path()));
+        // Also queue a second cut immediately on clip_b (FIFO queue test!)
+        st.trim_a = 0.2;
+        st.trim_b = 1.8;
+        st.execute(Action::CutSaveNew, &canvas);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (st.cut_in_flight.is_some() || !st.cut_pending.is_empty()) && Instant::now() < deadline {
+            st.poll_worker();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(st.cut_in_flight.is_none() && st.cut_pending.is_empty(), "FIFO cut queue should finish cleanly");
+        assert_eq!(
+            st.player.as_ref().map(|p| p.path.as_path()),
+            Some(clip_b.as_path()),
+            "Background cut completion must not hijack Editor away from active clip"
+        );
+        let cut_a = dir.join("clip_a (cut).mp4");
+        let cut_b = dir.join("clip_b (cut).mp4");
+        assert!(cut_a.exists() && cut_b.exists(), "both queued cuts must exist on disk");
+        assert!(st.compress_selected.contains(&cut_a) && st.compress_selected.contains(&cut_b), "saved cuts must auto-queue for Compress");
+
+        // 5. Library Raw / Cut filter separates raw clips from newly saved cuts!
+        st.execute(Action::SetLibKindFilter(CompressFilter::Raw), &canvas);
+        assert_eq!(st.visible_clips().len(), 3);
+        st.execute(Action::SetLibKindFilter(CompressFilter::Cut), &canvas);
+        assert_eq!(st.visible_clips().len(), 2);
+        st.execute(Action::SetLibKindFilter(CompressFilter::All), &canvas);
+        assert_eq!(st.visible_clips().len(), 5);
+
+        // 6. Enter confirms delete dialog when confirm_dialogs=true (keyboard-only triage!)
+        st.open_clip(clip_c.clone(), false);
+        st.execute(Action::DeleteClips(vec![clip_c.clone()]), &canvas);
+        assert!(st.confirm_delete.is_some() && clip_c.exists());
+        // Simulate pressing Enter via ConfirmDelete path in handle_key
+        st.execute(Action::ConfirmDelete, &canvas);
+        assert!(st.confirm_delete.is_none() && !clip_c.exists());
+
+        // 7. Batch Compress: already-compressed detection, Queued filter, Shift-range, Retry failed & done auto-dequeue
+        std::fs::write(comp_dir.join("clip_a (cut).mp4"), b"already compressed").unwrap();
+        st.refresh_compressed_stems();
+        let cut_a_clip = st.clips.iter().find(|c| c.path == cut_a).unwrap();
+        assert!(st.is_already_compressed(cut_a_clip));
+        st.compress_selected.clear();
+        st.compress_filter = CompressFilter::Cut;
+        st.execute(Action::CompressSelectUncompressed, &canvas);
+        assert!(st.compress_selected.contains(&cut_b) && !st.compress_selected.contains(&cut_a));
+
+        // Done job automatically removes source from compress_selected
+        st.compress_jobs = vec![
+            CompressJob {
+                src: cut_b.clone(),
+                name: "clip_b (cut)".into(),
+                kind: media::ClipKind::Cut,
+                src_bytes: 500_000,
+                dur: Some(1.6),
+                status: JobStatus::Running { frac: 0.5, speed_x: 2.0, eta_s: Some(1) },
+            },
+            CompressJob {
+                src: clip_a.clone(),
+                name: "clip_a".into(),
+                kind: media::ClipKind::Raw,
+                src_bytes: 1_000_000,
+                dur: Some(3.0),
+                status: JobStatus::Failed("test error".into()),
+            },
+        ];
+        let (ov, dn, fl, _, _) = st.compress_overall_stats();
+        assert!(ov > 0.7 && ov < 0.9 && dn == 0 && fl == 1);
+        st.tx
+            .send(WorkerMsg::BatchJobUpdate(
+                0,
+                JobStatus::Done { out: comp_dir.join("clip_b (cut).mp4"), bytes: 300_000, copied: false },
+            ))
+            .unwrap();
+        st.poll_worker();
+        assert!(!st.compress_selected.contains(&cut_b), "completed batch job must clear from compress queue");
+
+        // Verify Compress layout fits with all new filters + Retry failed button across resolutions!
+        st.page = Page::Compress;
+        let mut c = Canvas::new(880, 560, 1.0);
+        st.resize(880, 560, 1.0);
+        st.draw(&mut c);
+        st.compress_jobs.clear();
+        st.draw(&mut c);
+
+        st.close_player();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

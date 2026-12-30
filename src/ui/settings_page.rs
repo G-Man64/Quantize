@@ -154,6 +154,7 @@ impl UiState {
 
         let rows = vec![
             row("Confirmation dialogs", "Ask before actions like deleting clips", Ctl::Toggle(self.settings.confirm_dialogs, Action::ToggleConfirmDialogs)),
+            row("Auto-queue cuts for Compress", "Add saved cuts to your Batch Compress queue", Ctl::Toggle(self.settings.auto_queue_cuts, Action::ToggleAutoQueueCuts)),
         ];
         self.group(c, x, y, w, "Behavior", rows);
 

@@ -292,6 +292,8 @@ pub struct Settings {
     pub sidebar_wide: bool,
     /// Ask for confirmation before actions such as deleting clips.
     pub confirm_dialogs: bool,
+    /// Automatically add newly saved trimmed cuts to the Batch Compress queue.
+    pub auto_queue_cuts: bool,
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -352,6 +354,7 @@ impl Default for Settings {
             sidebar: true,
             sidebar_wide: true,
             confirm_dialogs: true,
+            auto_queue_cuts: true,
             unread: false,
         }
     }
@@ -512,6 +515,7 @@ impl Settings {
                 ("sidebar", _) => s.sidebar = flag,
                 ("sidebar_wide", _) => s.sidebar_wide = flag,
                 ("confirm_dialogs", _) => s.confirm_dialogs = flag,
+                ("auto_queue_cuts", _) => s.auto_queue_cuts = flag,
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
                 _ => {}
             }
@@ -547,7 +551,7 @@ impl Settings {
             None => String::new(),
         };
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\nconfirm_dialogs={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\nconfirm_dialogs={}\nauto_queue_cuts={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -591,6 +595,7 @@ impl Settings {
             self.sidebar as u32,
             self.sidebar_wide as u32,
             self.confirm_dialogs as u32,
+            self.auto_queue_cuts as u32,
             self.audio_tracks,
             self.track_devices.iter().enumerate().map(|(i, t)| format!("track_{i}={t}\n")).collect::<String>(),
             self.games.iter().map(|g| format!("game={}|{}\n", g.0, g.1)).collect::<String>()
@@ -646,7 +651,7 @@ impl Settings {
         a.restore_token = new.restore_token.clone();
         // This decides when the recorder runs, not how. See `Daemon::sync_recorder`.
         a.on_game = new.on_game;
-        (a.ui_scale, a.sidebar, a.sidebar_wide, a.confirm_dialogs) = (new.ui_scale, new.sidebar, new.sidebar_wide, new.confirm_dialogs);
+        (a.ui_scale, a.sidebar, a.sidebar_wide, a.confirm_dialogs, a.auto_queue_cuts) = (new.ui_scale, new.sidebar, new.sidebar_wide, new.confirm_dialogs, new.auto_queue_cuts);
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());
@@ -736,7 +741,7 @@ mod tests {
             &|s| s.disk = !s.disk,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 25] = [
+        let no: [&dyn Fn(&mut Settings); 26] = [
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,
             &|s| s.hotkey_vk = 0x70,
@@ -758,6 +763,7 @@ mod tests {
             &|s| s.sidebar = !s.sidebar,
             &|s| s.sidebar_wide = !s.sidebar_wide,
             &|s| s.confirm_dialogs = !s.confirm_dialogs,
+            &|s| s.auto_queue_cuts = !s.auto_queue_cuts,
             &|s| s.log = !s.log,
             &|s| s.told = "9.9.9".into(),
             &|s| s.on_game = !s.on_game,
@@ -963,13 +969,18 @@ mod tests {
 
         let mut s = Settings::default();
         assert!(s.confirm_dialogs);
+        assert!(s.auto_queue_cuts);
         s.confirm_dialogs = false;
+        s.auto_queue_cuts = false;
         s.save_to(&p).unwrap();
-        assert!(!Settings::load_from(&p).confirm_dialogs);
+        let l1 = Settings::load_from(&p);
+        assert!(!l1.confirm_dialogs && !l1.auto_queue_cuts);
 
         s.confirm_dialogs = true;
+        s.auto_queue_cuts = true;
         s.save_to(&p).unwrap();
-        assert!(Settings::load_from(&p).confirm_dialogs);
+        let l2 = Settings::load_from(&p);
+        assert!(l2.confirm_dialogs && l2.auto_queue_cuts);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
