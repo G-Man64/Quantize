@@ -57,54 +57,44 @@ typedef struct {
     void *userdata;
 } OcKdeDbus;
 
-/* Composite the 32x32 Quantize Lucide clapperboard icon into ARGB32 with a status badge:
- * mode: 0=on (full color + green dot), 1=off (dimmed), 2=paused (dimmed + amber dot), 3=recording/saved (bright red dot)
+static float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+/* Draw the white clapperboard outline on a transparent background into ARGB32, showing the state:
+ * mode: 0=on (plain white), 1=off (dimmed), 2=paused (dimmed + amber dot), 3=recording/saved (white + red dot)
  */
 static void render_tray_icon(uint8_t *out, int mode) {
-    memset(out, 0, 32 * 32 * 4);
+    const float cx = 26.0f, cy = 26.0f, r_dot = 5.0f, r_gap = 7.0f;
+    const bool dim = mode == 1 || mode == 2;
+    const bool dot = mode == 2 || mode == 3;
+    const uint8_t dot_r = mode == 3 ? 255 : 245;
+    const uint8_t dot_g = mode == 3 ? 82 : 185;
+    const uint8_t dot_b = mode == 3 ? 74 : 66;
     for (int y = 0; y < 32; y++) {
         for (int x = 0; x < 32; x++) {
-            size_t idx = ((size_t)y * 32 + (size_t)x) * 4;
-            uint8_t r = QUANTIZE_TRAY_RGBA[idx + 0];
-            uint8_t g = QUANTIZE_TRAY_RGBA[idx + 1];
-            uint8_t b = QUANTIZE_TRAY_RGBA[idx + 2];
-            uint8_t a = QUANTIZE_TRAY_RGBA[idx + 3];
+            size_t i = (size_t)y * 32 + (size_t)x;
+            float a = (float)QUANTIZE_TRAY_ALPHA[i] * (dim ? 0.5f : 1.0f);
+            uint8_t r = 255, g = 255, b = 255;
 
-            if (mode == 1 || mode == 2) {
-                /* Dimmed / desaturated for Off or Paused */
-                uint8_t lum = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
-                r = (uint8_t)((lum * 3 + r) / 4);
-                g = (uint8_t)((lum * 3 + g) / 4);
-                b = (uint8_t)((lum * 3 + b) / 4);
-                a = (uint8_t)((a * 175) / 255);
-            }
-
-            /* Bottom-right status indicator badge (center 24.5, 24.5) */
-            float dx = (float)x - 24.5f;
-            float dy = (float)y - 24.5f;
-            float dist = __builtin_sqrtf(dx * dx + dy * dy);
-            if (dist <= 6.2f) {
-                if (dist <= 4.3f) {
-                    a = 255;
-                    if (mode == 3) { r = 255; g = 82; b = 74; }       /* Recording / Saved */
-                    else if (mode == 0) { r = 64; g = 216; b = 122; } /* Replay active */
-                    else if (mode == 2) { r = 245; g = 185; b = 66; } /* Paused */
-                    else { r = 125; g = 125; b = 125; }               /* Off */
-                } else {
-                    /* Crisp dark halo around badge for contrast over the clapperboard */
-                    float edge = dist > 5.2f ? (6.2f - dist) : 1.0f;
-                    uint8_t ha = (uint8_t)(edge * 235.0f);
-                    if (ha > a) a = ha;
-                    r = (uint8_t)((r * (255 - ha) + 12 * ha) / 255);
-                    g = (uint8_t)((g * (255 - ha) + 12 * ha) / 255);
-                    b = (uint8_t)((b * (255 - ha) + 12 * ha) / 255);
+            if (dot) {
+                /* A clear gap, not a dark ring, separates the dot from the outline on any panel colour */
+                float dx = (float)x + 0.5f - cx;
+                float dy = (float)y + 0.5f - cy;
+                float dist = __builtin_sqrtf(dx * dx + dy * dy);
+                float cover = clamp01(r_dot + 0.5f - dist);
+                a *= clamp01(dist - r_gap + 0.5f);
+                if (cover > 0.0f) {
+                    a = cover * 255.0f;
+                    r = dot_r; g = dot_g; b = dot_b;
                 }
             }
 
-            out[idx + 0] = a;
-            out[idx + 1] = r;
-            out[idx + 2] = g;
-            out[idx + 3] = b;
+            uint8_t alpha = (uint8_t)(a + 0.5f);
+            out[i * 4 + 0] = alpha;
+            out[i * 4 + 1] = alpha ? r : 0;
+            out[i * 4 + 2] = alpha ? g : 0;
+            out[i * 4 + 3] = alpha ? b : 0;
         }
     }
 }
