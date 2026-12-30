@@ -4815,9 +4815,9 @@ impl UiState {
             WKey::Character(ch) => match (ctrl, ch.as_str().to_lowercase().as_str()) {
                 (true, "1") => self.execute(Action::Page(Page::Library), canvas),
                 (true, "2") => self.execute(Action::Page(Page::Editor), canvas),
-                (true, "3") => self.execute(Action::Page(Page::Settings), canvas),
+                (true, "3") => self.execute(Action::Page(Page::Compress), canvas),
                 (true, "4") => self.execute(Action::Page(Page::Values), canvas),
-                (true, "5") => self.execute(Action::Page(Page::Compress), canvas),
+                (true, "5") => self.execute(Action::Page(Page::Settings), canvas),
                 (true, "+") | (true, "=") => {
                     let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
                     let next = (cur / 25 * 25 + 25).min(250);

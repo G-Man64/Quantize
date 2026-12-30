@@ -26,9 +26,9 @@ struct Tab {
 const TABS: [Tab; 5] = [
     Tab { page: Page::Library, icon: icons::MOVIE, name: "Library", tip: "Library\tCtrl+1", low: false },
     Tab { page: Page::Editor, icon: icons::SCISSORS, name: "Editor", tip: "Editor\tCtrl+2", low: false },
-    Tab { page: Page::Compress, icon: icons::STACK_2, name: "Compress", tip: "Compress\tCtrl+5", low: false },
+    Tab { page: Page::Compress, icon: icons::STACK_2, name: "Compress", tip: "Compress\tCtrl+3", low: false },
     Tab { page: Page::Values, icon: icons::GAUGE, name: "Stats", tip: "Stats\tCtrl+4", low: true },
-    Tab { page: Page::Settings, icon: icons::SETTINGS, name: "Settings", tip: "Settings\tCtrl+3", low: true },
+    Tab { page: Page::Settings, icon: icons::SETTINGS, name: "Settings", tip: "Settings\tCtrl+5", low: true },
 ];
 
 impl UiState {
