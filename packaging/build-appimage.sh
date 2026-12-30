@@ -115,6 +115,14 @@ print(f"    Bundled {copied} shared libraries into {libdir}")
 PY
 fi
 
+echo "==> Collecting licences..."
+LICENSE_DIR="$APPDIR/usr/share/licenses/quantize"
+if [ "$BUNDLE_FFMPEG" = "1" ]; then
+  python3 "$ROOT/packaging/collect-licenses.py" "$LICENSE_DIR" "$APPDIR/usr/lib"
+else
+  python3 "$ROOT/packaging/collect-licenses.py" "$LICENSE_DIR"
+fi
+
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 set -e

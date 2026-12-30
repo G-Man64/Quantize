@@ -9,7 +9,7 @@
   <a href="https://github.com/G-Man64/Quantize/releases"><img src="https://img.shields.io/github/downloads/G-Man64/Quantize/total?label=downloads&color=brightgreen" alt="Total downloads" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20(Wayland%20%2F%20X11)-informational" alt="Linux Wayland and X11" />
   <img src="https://img.shields.io/badge/built%20with-Rust-orange" alt="Built with Rust" />
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-green" alt="GPL 3.0 or later" /></a>
 </p>
 
 A fast, lightweight game clipper and instant replay recorder for Linux, written in Rust. It runs quietly in the background using your GPU, saves recent gameplay with one hotkey, and lets you trim and share clips without slowing down your games.
@@ -131,4 +131,6 @@ QUANTIZE_TEST_SYNTHETIC=1 ./dist/Quantize-0.4.5-x86_64.AppImage --test 10 --code
 
 ## License
 
-Licensed under `MIT` (see [Cargo.toml](Cargo.toml) and [packaging/PKGBUILD](packaging/PKGBUILD)). Originally ported from OpenClip for native Linux and KDE Plasma 6.
+Quantize is free software under the [GNU General Public License, version 3 or later](LICENSE). You can use, change and share it, but if you distribute a changed version, you must share its source under the same licence. Versions up to 0.4.5 were released under MIT.
+
+It started as a Linux port of [OpenClip](https://github.com/m0r1s/openclip) by m0r1s, which is under MIT. See [licenses](licenses/README.md) for its notice and those of the icons and font.

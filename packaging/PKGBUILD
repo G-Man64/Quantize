@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Lightweight native Linux game clipping & replay buffer daemon + editor (KDE Plasma Wayland / PipeWire / NVENC & VA-API)"
 arch=('x86_64')
 url="https://github.com/G-Man64/Quantize"
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=(
   'ffmpeg'
   'pipewire'
@@ -24,6 +24,7 @@ makedepends=(
   'pkgconf'
   'shaderc'
   'gcc'
+  'python'
 )
 optdepends=(
   'xdg-desktop-portal-kde: Native KDE Plasma 6 ScreenCast & GlobalShortcuts support'
@@ -41,6 +42,7 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --release --locked
+  python3 packaging/collect-licenses.py target/licenses
 }
 
 check() {
@@ -54,6 +56,7 @@ package() {
   cd "${startdir}/.."
   install -Dm755 "target/release/quantize" "${pkgdir}/usr/bin/quantize"
   install -Dm644 "packaging/quantize.desktop" "${pkgdir}/usr/share/applications/quantize.desktop"
+  install -Dm644 -t "${pkgdir}/usr/share/licenses/quantize" target/licenses/*
   if [ -f "assets/icon.svg" ]; then
     install -Dm644 "assets/icon.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/quantize.svg"
   fi
