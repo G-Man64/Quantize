@@ -14,6 +14,7 @@ use crate::settings::{self, Settings, DATES, KEYS, PRESETS};
 use crate::{games, icons, screens, share, tidy, toast, update};
 
 mod compress_page;
+mod editor_page;
 mod nav;
 mod settings_page;
 mod widgets;
@@ -45,7 +46,8 @@ const RATES: [(u32, &str); 4] = [(30, "30"), (60, "60"), (120, "120"), (144, "14
 const SORTS: [(u32, &str); 5] = [(0, "Newest"), (1, "Oldest"), (2, "Longest"), (3, "Largest"), (4, "Name")];
 const HEIGHTS: [(u32, &str); 4] = [(0, "Native"), (1440, "1440p"), (1080, "1080p"), (720, "720p")];
 const UI_SCALES: [(u32, &str); 6] = [(0, "Auto"), (100, "100%"), (125, "125%"), (150, "150%"), (175, "175%"), (200, "200%")];
-const STRIP: usize = 12;
+const STRIP: usize = 20;
+const WAVEFORM_BINS: usize = 240;
 
 fn decode_logo() -> Option<Img> {
     let dec = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
@@ -81,6 +83,17 @@ pub fn clock(s: f64) -> String {
         format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
     } else {
         format!("{}:{:02}", t / 60, t % 60)
+    }
+}
+
+pub fn clock_precise(s: f64) -> String {
+    let total_cs = (s.max(0.0) * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let secs = total_cs / 100;
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}.{:02}", secs / 3600, secs / 60 % 60, secs % 60, cs)
+    } else {
+        format!("{}:{:02}.{:02}", secs / 60, secs % 60, cs)
     }
 }
 
@@ -175,7 +188,23 @@ enum Action {
     ToggleMixer,
     DragTrimA,
     DragTrimB,
+    DragTrimRegion,
+    DragTimelinePan,
+    SetTrimStartHere,
+    SetTrimEndHere,
+    ResetTrim,
+    JumpToTrimStart,
+    JumpToTrimEnd,
+    PreviewTrim,
+    ToggleLoopSelection,
+    CycleSpeed,
+    ZoomTimeline(f64),
+    ResetZoom,
+    EditorUndo,
+    EditorRedo,
+    ToggleShortcuts,
     DragGain,
+    MasterGainSlider,
     ResetGain,
     PartGain(usize, f32),
     PartGainSlider(usize),
@@ -212,6 +241,7 @@ enum Action {
     ScrollBarLib,
     ScrollBarSet,
     ScrollBarCompress,
+    ScrollBarEditorSide,
     ToggleDesktopAudio,
     SetSoundDev(String),
     ToggleMic,
@@ -606,8 +636,25 @@ struct UiState {
     fullscreen: bool,
     dragging: Option<Action>,
     drag_bar: R,
+    drag_was_playing: bool,
+    drag_anchor_t: f64,
+    drag_anchor_a: f64,
+    drag_anchor_b: f64,
+    drag_anchor_mx: f32,
+    drag_anchor_view: f64,
     /// The seek bar or the timeline on this page.
     track: R,
+    editor_pan_bar: R,
+    editor_zoom: f64,
+    editor_view_start: f64,
+    editor_sidebar_scroll: f32,
+    editor_sidebar_target: f32,
+    editor_sidebar_max: f32,
+    editor_sidebar_rect: R,
+    editor_shortcuts_open: bool,
+    editor_undo: Vec<(f64, f64)>,
+    editor_redo: Vec<(f64, f64)>,
+    editor_clip_bytes: u64,
 
     // Settings dynamic lists & capture
     screens: Vec<screens::Screen>,
@@ -753,7 +800,24 @@ impl UiState {
             fullscreen: false,
             dragging: None,
             drag_bar: R::default(),
+            drag_was_playing: false,
+            drag_anchor_t: 0.0,
+            drag_anchor_a: 0.0,
+            drag_anchor_b: 0.0,
+            drag_anchor_mx: 0.0,
+            drag_anchor_view: 0.0,
             track: R::default(),
+            editor_pan_bar: R::default(),
+            editor_zoom: 1.0,
+            editor_view_start: 0.0,
+            editor_sidebar_scroll: 0.0,
+            editor_sidebar_target: 0.0,
+            editor_sidebar_max: 0.0,
+            editor_sidebar_rect: R::default(),
+            editor_shortcuts_open: false,
+            editor_undo: vec![],
+            editor_redo: vec![],
+            editor_clip_bytes: 0,
             screens: vec![],
             out_devs: vec![],
             mic_devs: vec![],
@@ -1139,9 +1203,18 @@ impl UiState {
     }
 
     fn open_clip(&mut self, path: PathBuf, edit: bool) {
-        if let Some(pl) = Player::open(&path, self.settings.volume as f32 / 100.0) {
+        if let Some(mut pl) = Player::open(&path, self.settings.volume as f32 / 100.0) {
             self.trim_a = 0.0;
             self.trim_b = pl.duration;
+            pl.loop_a = 0.0;
+            pl.loop_b = pl.duration;
+            pl.loop_selection = true;
+            self.editor_zoom = 1.0;
+            self.editor_view_start = 0.0;
+            self.editor_undo.clear();
+            self.editor_redo.clear();
+            self.editor_shortcuts_open = false;
+            self.editor_clip_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
             self.player = Some(pl);
             self.page = if edit { Page::Editor } else { Page::Viewer };
             self.mixer_open = false;
@@ -1159,12 +1232,12 @@ impl UiState {
         }
         self.strip_for = Some(path.to_path_buf());
         self.strip = vec![None; STRIP];
-        self.waveform = vec![0.0; 120];
+        self.waveform = vec![0.0; WAVEFORM_BINS];
         let p = path.to_path_buf();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let wf = media::waveform(&p, 120);
-            let imgs = media::strip(&p, 180, STRIP);
+            let wf = media::waveform(&p, WAVEFORM_BINS);
+            let imgs = media::strip(&p, 160, STRIP);
             let _ = tx.send(WorkerMsg::Strip(p, imgs, wf));
         });
     }
@@ -1601,19 +1674,120 @@ impl UiState {
             Action::SelectNone => self.selected.clear(),
             Action::PlayPause => {
                 if let Some(ref mut pl) = self.player {
-                    let p = !pl.playing;
-                    pl.set_playing(p);
+                    if pl.playing {
+                        pl.set_playing(false);
+                    } else {
+                        if pl.speed < 0.0 {
+                            pl.speed = 1.0;
+                        }
+                        pl.set_playing(true);
+                    }
                 }
             }
             Action::StepSec(dt) => {
                 if let Some(ref mut pl) = self.player {
-                    let t = pl.pos + dt;
+                    let t = (pl.pos + dt).clamp(0.0, pl.duration);
+                    let dur = pl.duration;
                     pl.seek(t);
+                    if self.page == Page::Editor {
+                        self.editor_ensure_visible(t, dur);
+                    }
                 }
             }
             Action::StepFrame(df) => {
                 if let Some(ref mut pl) = self.player {
                     pl.step_frame(df);
+                    let (t, dur) = (pl.pos, pl.duration);
+                    if self.page == Page::Editor {
+                        self.editor_ensure_visible(t, dur);
+                    }
+                }
+            }
+            Action::SetTrimStartHere => {
+                self.editor_mark_in_here();
+                self.notify(format!("Clip start set to {}", clock_precise(self.trim_a)), false);
+            }
+            Action::SetTrimEndHere => {
+                self.editor_mark_out_here();
+                self.notify(format!("Clip end set to {}", clock_precise(self.trim_b)), false);
+            }
+            Action::ResetTrim => {
+                if let Some(dur) = self.player.as_ref().map(|p| p.duration) {
+                    if self.trim_a > 0.01 || self.trim_b < dur - 0.01 {
+                        self.editor_push_undo(self.trim_a, self.trim_b);
+                        self.editor_set_trim(0.0, dur);
+                        self.notify("Trim handles reset", false);
+                    }
+                }
+            }
+            Action::JumpToTrimStart => {
+                let target = self.trim_a;
+                if let Some(ref mut pl) = self.player {
+                    let dur = pl.duration;
+                    pl.seek(target);
+                    self.editor_ensure_visible(target, dur);
+                }
+            }
+            Action::JumpToTrimEnd => {
+                let target = self.trim_b;
+                if let Some(ref mut pl) = self.player {
+                    let dur = pl.duration;
+                    pl.seek(target);
+                    self.editor_ensure_visible(target, dur);
+                }
+            }
+            Action::PreviewTrim => {
+                let target = self.trim_a;
+                if let Some(ref mut pl) = self.player {
+                    let dur = pl.duration;
+                    if pl.speed <= 0.0 {
+                        pl.speed = 1.0;
+                    }
+                    pl.loop_selection = true;
+                    pl.seek(target);
+                    pl.set_playing(true);
+                    self.editor_ensure_visible(target, dur);
+                }
+            }
+            Action::ToggleLoopSelection => {
+                if let Some(ref mut pl) = self.player {
+                    let next = !pl.loop_selection;
+                    pl.set_loop_selection(next);
+                }
+            }
+            Action::CycleSpeed => {
+                if let Some(ref mut pl) = self.player {
+                    let next = editor_page::SPEED_STEPS
+                        .iter()
+                        .copied()
+                        .find(|&s| s > pl.speed + 0.05)
+                        .unwrap_or(editor_page::SPEED_STEPS[0]);
+                    pl.set_speed(next);
+                }
+            }
+            Action::ZoomTimeline(factor) => {
+                if let Some(pos) = self.player.as_ref().map(|p| p.pos) {
+                    self.editor_zoom_around(factor, pos);
+                }
+            }
+            Action::ResetZoom => {
+                self.editor_zoom = 1.0;
+                self.editor_view_start = 0.0;
+            }
+            Action::EditorUndo => {
+                if self.editor_undo_trim() {
+                    self.notify("Undid trim change", false);
+                }
+            }
+            Action::EditorRedo => {
+                if self.editor_redo_trim() {
+                    self.notify("Redid trim change", false);
+                }
+            }
+            Action::ToggleShortcuts => {
+                self.editor_shortcuts_open = !self.editor_shortcuts_open;
+                if self.editor_shortcuts_open {
+                    self.mixer_open = false;
                 }
             }
             Action::PrevClip | Action::NextClip => {
@@ -1645,7 +1819,12 @@ impl UiState {
                 self.settings.column = !self.settings.column;
                 self.save_settings();
             }
-            Action::ToggleMixer => self.mixer_open = !self.mixer_open,
+            Action::ToggleMixer => {
+                self.mixer_open = !self.mixer_open;
+                if self.mixer_open {
+                    self.editor_shortcuts_open = false;
+                }
+            }
             Action::ResetGain => {
                 if let Some(ref mut pl) = self.player {
                     pl.gain = 1.0;
@@ -1664,6 +1843,7 @@ impl UiState {
             }
             Action::ResetPartGains => {
                 if let Some(ref mut pl) = self.player {
+                    pl.gain = 1.0;
                     pl.part_gains = [1.0; crate::audio::MAX_PARTS];
                     pl.saved_part_gains = [1.0; crate::audio::MAX_PARTS];
                     pl.sync_audio(None);
@@ -1959,14 +2139,18 @@ impl UiState {
             Action::SeekBar
             | Action::DragTrimA
             | Action::DragTrimB
+            | Action::DragTrimRegion
+            | Action::DragTimelinePan
             | Action::DragGain
+            | Action::MasterGainSlider
             | Action::PartGainSlider(_)
             | Action::QualitySlider
             | Action::MicVolSlider
             | Action::KeyLengthSlider(_)
             | Action::ScrollBarLib
             | Action::ScrollBarSet
-            | Action::ScrollBarCompress => {}
+            | Action::ScrollBarCompress
+            | Action::ScrollBarEditorSide => {}
         }
     }
 
@@ -1977,10 +2161,16 @@ impl UiState {
             Action::SeekBar
             | Action::DragTrimA
             | Action::DragTrimB
+            | Action::MasterGainSlider
             | Action::QualitySlider
             | Action::MicVolSlider
             | Action::KeyLengthSlider(_) => CursorIcon::EwResize,
-            Action::DragGain | Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress => CursorIcon::NsResize,
+            Action::DragTrimRegion | Action::DragTimelinePan => CursorIcon::Grab,
+            Action::DragGain
+            | Action::ScrollBarLib
+            | Action::ScrollBarSet
+            | Action::ScrollBarCompress
+            | Action::ScrollBarEditorSide => CursorIcon::NsResize,
             Action::SearchBox | Action::RenameTitle(_) => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
@@ -2121,6 +2311,12 @@ impl UiState {
             scrolling = true;
         } else {
             self.compress_scroll = self.compress_scroll_target;
+        }
+        if (self.editor_sidebar_target - self.editor_sidebar_scroll).abs() > 0.25 {
+            self.editor_sidebar_scroll += (self.editor_sidebar_target - self.editor_sidebar_scroll) * sk;
+            scrolling = true;
+        } else {
+            self.editor_sidebar_scroll = self.editor_sidebar_target;
         }
 
         self.mo.frame();
@@ -2673,9 +2869,12 @@ impl UiState {
         let row_indices: Vec<usize> = (0..crate::audio::MAX_PARTS).filter(|&i| parts_present[i]).collect();
         let n_rows = row_indices.len();
         let same = self.player.as_ref().map(|p| p.stems).unwrap_or_default().same;
+        let master_gain = self.player.as_ref().map_or(1.0, |p| p.gain);
+        let show_master = self.page == Page::Editor && n_rows >= 1;
+        let master_h = if show_master { 46.0 } else { 0.0 };
 
         let pw = 416.0;
-        let ph = 82.0 + n_rows.max(1) as f32 * 42.0;
+        let ph = 82.0 + master_h + n_rows.max(1) as f32 * 42.0;
         let pop_k = self.mo.to("mix_pop", 0.0, 1.0, 14.0);
         let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0) + (1.0 - pop_k) * 8.0, pw, ph);
         c.set_alpha(0.25 + 0.75 * pop_k);
@@ -2689,16 +2888,47 @@ impl UiState {
             format!("Audio Tracks ({n_rows})")
         };
         c.text(&header, r(pop.x + 14.0, pop.y + 10.0, 240.0, 24.0), 13.5, true, Al::L, TEXT);
-        let modified = row_indices.iter().any(|&i| (part_gains[i] - 1.0).abs() > 0.02);
+        let modified = (master_gain - 1.0).abs() > 0.02 || row_indices.iter().any(|&i| (part_gains[i] - 1.0).abs() > 0.02);
         if modified {
             self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all to 100%"));
         }
 
+        let mut list_y = pop.y + 42.0;
+        if show_master {
+            let ry = list_y;
+            let mb = r(pop.x + 14.0, ry + 2.0, 28.0, 28.0);
+            let master_on = master_gain > 0.01;
+            self.btn_tip(
+                c,
+                mb,
+                "",
+                Some(if master_on { icons::VOLUME } else { icons::VOLUME_OFF }),
+                (master_gain - 1.0).abs() > 0.02,
+                false,
+                Action::ResetGain,
+                Some("Reset master loudness to 100%"),
+            );
+            c.text("Master Gain", r(pop.x + 48.0, ry + 2.0, 124.0, 28.0), 12.0, true, Al::L, TEXT);
+            let sbar = r(pop.x + 176.0, ry + 9.0, 170.0, 14.0);
+            self.slider(c, sbar, (master_gain / 2.0).clamp(0.0, 1.0), Action::MasterGainSlider, Some("Clip loudness (0–200%, Up/Down keys)"));
+            let pct = format!("{}%", (master_gain * 100.0).round() as u32);
+            c.text(
+                &pct,
+                r(pop.x + 352.0, ry + 2.0, 50.0, 28.0),
+                12.0,
+                (master_gain - 1.0).abs() > 0.02,
+                Al::R,
+                if (master_gain - 1.0).abs() > 0.02 { WHITE } else { SUB },
+            );
+            c.line(pop.x + 14.0, ry + 38.0, pop.right() - 14.0, ry + 38.0, wa(0.10), 1.0);
+            list_y += master_h;
+        }
+
         if row_indices.is_empty() {
-            c.text("No audio tracks in this clip", r(pop.x + 14.0, pop.y + 44.0, pop.w - 28.0, 28.0), 12.5, false, Al::L, DIM);
+            c.text("No audio tracks in this clip", r(pop.x + 14.0, list_y + 2.0, pop.w - 28.0, 28.0), 12.5, false, Al::L, DIM);
         } else {
             for (row_i, &i) in row_indices.iter().enumerate() {
-                let ry = pop.y + 42.0 + row_i as f32 * 42.0;
+                let ry = list_y + row_i as f32 * 42.0;
                 let g = part_gains[i];
                 let shared = row_indices.iter().any(|&k| k != i && same[k] == same[i]);
                 let enabled = g > 0.01;
@@ -2763,154 +2993,6 @@ impl UiState {
             let lbl = self.out_devs.iter().find(|d| d.0 == dev).map_or_else(|| dev.to_string(), |d| d.1.clone());
             let ic = Self::track_icon_for(&lbl);
             (lbl, ic)
-        }
-    }
-
-    fn draw_editor(&mut self, c: &mut Canvas, area: R) {
-        let Some(pl) = self.player.as_ref() else {
-            self.page = Page::Library;
-            return;
-        };
-        let (path, vw, vh, vfps, hw, dur, pos, playing, gain, parts_present, part_gains, part_names, part_codecs, track_count) = (
-            pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.duration, pl.pos, pl.playing, pl.gain,
-            pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.part_codecs.clone(), pl.track_count,
-        );
-
-        let side_w = if self.settings.column { 240.0 } else { 0.0 };
-        if self.settings.column {
-            let side = r(area.x + 16.0, area.y + 16.0, side_w - 16.0, area.h - 32.0);
-            c.fill(side, 10.0, WELL);
-            c.text("Clips", r(side.x + 12.0, side.y + 10.0, side.w - 24.0, 22.0), 13.0, true, Al::L, SUB);
-            let mut y = side.y + 38.0;
-            for (idx, cl) in self.clips.clone().into_iter().take(18).enumerate() {
-                if y + 32.0 > side.bottom() { break; }
-                let row = r(side.x + 6.0, y, side.w - 12.0, 30.0);
-                let active = cl.path == path;
-                let hov = self.hit(row, Action::EditClip(cl.path.clone()));
-                let down = self.is_pressed(row) && hov;
-                let rh = self.mo.on(("ed_row", idx), hov, 12.0);
-                if active || rh > 0.02 {
-                    let bg = if active {
-                        mix(C(0x262626, 1.0), C(0x303030, 1.0), rh)
-                    } else if down {
-                        C(0x2c2c2c, 1.0)
-                    } else {
-                        C(0x1f1f1f, rh)
-                    };
-                    c.fill(row, 6.0, bg);
-                }
-                c.text(&cl.name(), r(row.x + 8.0, row.y, row.w - 16.0, row.h), 12.0, active, Al::L, if active { WHITE } else { mix(SUB, WHITE, rh) });
-                y += 34.0;
-            }
-        }
-
-        let ex = area.x + side_w + 16.0;
-        let ew = area.w - side_w - 32.0;
-        // Below the picture: 12 + the buttons 32 + 12 + the timeline 88 + 16. Above it: 16.
-        let vid_h = (area.h - 176.0).max(180.0);
-        let vid = r(ex, area.y + 16.0, ew, vid_h);
-
-        c.fill(vid, 10.0, C(0x050505, 1.0));
-        let ar = vw.max(1) as f32 / vh.max(1) as f32;
-        let (mut dw, mut dh) = (vid.w, vid.w / ar);
-        if dh > vid.h { dh = vid.h; dw = dh * ar; }
-        let dst = r(vid.x + (vid.w - dw) * 0.5, vid.y + (vid.h - dh) * 0.5, dw, dh);
-        if self.gpu_video {
-            c.punch_hole(dst, 8.0);
-            self.video_rect = Some((dst, 8.0));
-        } else if let Some(img) = self.player.as_mut().and_then(|p| p.refresh_rgba_fallback(1920)) {
-            c.image(&img, dst, 8.0);
-        }
-        let _ = self.hit(vid, Action::PlayPause);
-
-        // Editor toolbar row
-        let ty = vid.bottom() + 12.0;
-        let mut x = ex;
-        self.btn_tip(c, r(x, ty, 34.0, 32.0), "", Some(if self.settings.column { icons::LAYOUT_SIDEBAR_LEFT_COLLAPSE } else { icons::LAYOUT_SIDEBAR_LEFT_EXPAND }), false, false, Action::ToggleSidebar, Some("Toggle clip list"));
-        x += 40.0;
-        self.btn_tip(c, r(x, ty, 36.0, 32.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause\tSpace"));
-        x += 42.0;
-        self.btn_tip(c, r(x, ty, 34.0, 32.0), "-1f", None, false, false, Action::StepFrame(-1), Some("Previous frame\t,"));
-        x += 38.0;
-        self.btn_tip(c, r(x, ty, 34.0, 32.0), "+1f", None, false, false, Action::StepFrame(1), Some("Next frame\t."));
-        x += 42.0;
-        c.text(
-            &format!("{}  ({}–{}, {:.1}s)  ·  {}×{} {:.0}fps {}", clock(pos), clock(self.trim_a), clock(self.trim_b), (self.trim_b - self.trim_a).max(0.0), vw, vh, vfps.round(), hw),
-            r(x, ty, (ew - 450.0 - (x - ex)).max(160.0), 32.0), 12.0, false, Al::L, SUB,
-        );
-
-        // Right-side editor actions: Audio Mixer, Discord, Overwrite, Save New (Ctrl+S)
-        let mut rx = ex + ew;
-        rx -= 104.0;
-        self.btn_tip(c, r(rx, ty, 104.0, 32.0), "Save new", Some(icons::SCISSORS), false, true, Action::CutSaveNew, Some("Save trimmed copy\tCtrl+S"));
-        rx -= 102.0;
-        self.btn_tip(c, r(rx, ty, 96.0, 32.0), "Overwrite", None, false, false, Action::CutOverwrite, Some("Replace original clip"));
-        rx -= 118.0;
-        self.btn_tip(c, r(rx, ty, 112.0, 32.0), "Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy for Discord"));
-        let tlbl = if track_count >= 2 { format!("Tracks ({track_count})") } else { "Tracks".into() };
-        let tw = self.btn_w(c, &tlbl, true);
-        let any_adj = parts_present.iter().enumerate().any(|(i, &p)| p && (part_gains[i] - 1.0).abs() > 0.02);
-        rx -= tw + 6.0;
-        self.btn_tip(c, r(rx, ty, tw, 32.0), &tlbl, Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open || any_adj, false, Action::ToggleMixer, Some("Audio tracks"));
-
-        // 12-frame Timeline Strip + Audio Waveform + Master Gain Line + Draggable A/B Handles
-        let tl = r(ex, ty + 44.0, ew, 88.0);
-        self.track = tl;
-        c.sunk(tl, 8.0);
-
-        let fw = tl.w / STRIP as f32;
-        for (i, thumb) in self.strip.iter().enumerate() {
-            let cell = r(tl.x + i as f32 * fw, tl.y + 2.0, fw, 52.0);
-            if let Some(img) = thumb {
-                c.image(img, cell, 0.0);
-            }
-        }
-
-        // Waveform below thumbnail strip
-        let wf_y = tl.y + 56.0;
-        let wf_h = 28.0;
-        if !self.waveform.is_empty() {
-            let bw = tl.w / self.waveform.len() as f32;
-            for (i, &v) in self.waveform.iter().enumerate() {
-                let bh = (v * gain).clamp(0.05, 1.0) * wf_h;
-                c.fill(r(tl.x + i as f32 * bw, wf_y + (wf_h - bh) * 0.5, (bw - 1.0).max(1.0), bh), 1.0, wa(0.45));
-            }
-        }
-
-        // Master loudness line (draggable vertical line inside waveform)
-        let gain_y = wf_y + wf_h * (1.0 - (gain / 2.0).clamp(0.0, 1.0));
-        c.dashed_line(tl.x, gain_y, tl.right(), gain_y, wa(0.7), 1.5);
-        let _ = self.hit(r(tl.x, wf_y, tl.w, wf_h), Action::DragGain);
-        if (gain - 1.0).abs() > 0.02 {
-            self.btn(c, r(tl.right() - 84.0, tl.y + 4.0, 78.0, 22.0), &format!("{}% ×", (gain * 100.0).round() as u32), None, false, false, Action::ResetGain);
-        }
-
-        // Trim region dimmers + handles
-        let ax = tl.x + (self.trim_a / dur.max(0.01)) as f32 * tl.w;
-        let bx = tl.x + (self.trim_b / dur.max(0.01)) as f32 * tl.w;
-        c.fill(r(tl.x, tl.y, (ax - tl.x).max(0.0), tl.h), 6.0, C(0x000000, 0.62));
-        c.fill(r(bx, tl.y, (tl.right() - bx).max(0.0), tl.h), 6.0, C(0x000000, 0.62));
-        c.ring(r(ax, tl.y, (bx - ax).max(2.0), tl.h), 6.0, WHITE, 2.0);
-
-        let ha = r(ax - 7.0, tl.y, 14.0, tl.h);
-        let hb = r(bx - 7.0, tl.y, 14.0, tl.h);
-        let ha_hov = self.hit(ha, Action::DragTrimA) || self.dragging == Some(Action::DragTrimA);
-        let hb_hov = self.hit(hb, Action::DragTrimB) || self.dragging == Some(Action::DragTrimB);
-        let ah = self.mo.on("trim_a_h", ha_hov, 12.0);
-        let bh = self.mo.on("trim_b_h", hb_hov, 12.0);
-        let aw = 8.0 + 3.0 * ah;
-        let bw = 8.0 + 3.0 * bh;
-        c.fill(r(ax - aw * 0.5, tl.y + 16.0 - 4.0 * ah, aw, tl.h - 32.0 + 8.0 * ah), aw * 0.5, WHITE);
-        c.fill(r(bx - bw * 0.5, tl.y + 16.0 - 4.0 * bh, bw, tl.h - 32.0 + 8.0 * bh), bw * 0.5, WHITE);
-
-        // Playhead
-        let px = tl.x + (pos / dur.max(0.01)) as f32 * tl.w;
-        c.line(px, tl.y - 4.0, px, tl.bottom() + 4.0, RED, 2.0);
-        let _ = self.hit(r(tl.x, tl.y, tl.w, 54.0), Action::SeekBar);
-
-        // Multi-Track Audio Mixer Popup
-        if self.mixer_open {
-            self.draw_mixer_popup(c, ex + ew, ty - 12.0, parts_present, part_gains, &part_names, &part_codecs);
         }
     }
 
@@ -3026,31 +3108,104 @@ impl UiState {
         }
         let b = self.drag_bar;
         let frac = ((mx - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
+        let fine = self.mods.shift_key();
         match d {
             Action::SeekBar => {
-                if let Some(ref mut pl) = self.player {
-                    let t = frac * pl.duration;
-                    pl.scrub(t);
+                if let Some(dur) = self.player.as_ref().map(|p| p.duration) {
+                    let t = if self.page == Page::Editor {
+                        if fine {
+                            let (vs, ve) = self.editor_view_window(dur);
+                            let dt = ((mx - self.drag_anchor_mx) / b.w.max(1.0)) as f64 * (ve - vs) * 0.2;
+                            (self.drag_anchor_t + dt).clamp(0.0, dur)
+                        } else {
+                            self.editor_x_to_time(b, mx, dur)
+                        }
+                    } else {
+                        frac * dur
+                    };
+                    if let Some(ref mut pl) = self.player {
+                        pl.scrub(t);
+                    }
+                    if self.page == Page::Editor {
+                        self.editor_ensure_visible(t, dur);
+                    }
                 }
             }
             Action::DragTrimA => {
-                if let Some(ref mut pl) = self.player {
-                    self.trim_a = (frac * pl.duration).clamp(0.0, (self.trim_b - 0.5).max(0.0));
-                    pl.loop_a = self.trim_a;
-                    pl.scrub(self.trim_a);
+                if let Some(dur) = self.player.as_ref().map(|p| p.duration) {
+                    let min_span = editor_page::MIN_TRIM_SEC.min(dur);
+                    let raw_t = if fine {
+                        let (vs, ve) = self.editor_view_window(dur);
+                        let dt = ((mx - self.drag_anchor_mx) / b.w.max(1.0)) as f64 * (ve - vs) * 0.2;
+                        self.drag_anchor_a + dt
+                    } else {
+                        self.editor_x_to_time(b, mx, dur) - self.drag_anchor_t
+                    };
+                    let new_a = raw_t.clamp(0.0, (self.trim_b - min_span).max(0.0));
+                    self.trim_a = new_a;
+                    if let Some(ref mut pl) = self.player {
+                        pl.loop_a = new_a;
+                        pl.scrub(new_a);
+                    }
+                    self.editor_ensure_visible(new_a, dur);
                 }
             }
             Action::DragTrimB => {
-                if let Some(ref mut pl) = self.player {
-                    self.trim_b = (frac * pl.duration).clamp((self.trim_a + 0.5).min(pl.duration), pl.duration);
-                    pl.loop_b = self.trim_b;
-                    pl.scrub(self.trim_b);
+                if let Some(dur) = self.player.as_ref().map(|p| p.duration) {
+                    let min_span = editor_page::MIN_TRIM_SEC.min(dur);
+                    let raw_t = if fine {
+                        let (vs, ve) = self.editor_view_window(dur);
+                        let dt = ((mx - self.drag_anchor_mx) / b.w.max(1.0)) as f64 * (ve - vs) * 0.2;
+                        self.drag_anchor_b + dt
+                    } else {
+                        self.editor_x_to_time(b, mx, dur) - self.drag_anchor_t
+                    };
+                    let new_b = raw_t.clamp((self.trim_a + min_span).min(dur), dur);
+                    self.trim_b = new_b;
+                    if let Some(ref mut pl) = self.player {
+                        pl.loop_b = new_b;
+                        pl.scrub(new_b);
+                    }
+                    self.editor_ensure_visible(new_b, dur);
+                }
+            }
+            Action::DragTrimRegion => {
+                if let Some(dur) = self.player.as_ref().map(|p| p.duration) {
+                    let span = (self.drag_anchor_b - self.drag_anchor_a).max(editor_page::MIN_TRIM_SEC.min(dur));
+                    let cur_t = self.editor_x_to_time(b, mx, dur);
+                    let dt = (cur_t - self.drag_anchor_t) * if fine { 0.2 } else { 1.0 };
+                    let new_a = (self.drag_anchor_a + dt).clamp(0.0, (dur - span).max(0.0));
+                    let new_b = (new_a + span).min(dur);
+                    self.trim_a = new_a;
+                    self.trim_b = new_b;
+                    if let Some(ref mut pl) = self.player {
+                        pl.loop_a = new_a;
+                        pl.loop_b = new_b;
+                        pl.scrub(new_a);
+                    }
+                    self.editor_ensure_visible(new_a, dur);
+                }
+            }
+            Action::DragTimelinePan => {
+                if let Some(dur) = self.player.as_ref().map(|p| p.duration) {
+                    let (vs, ve) = self.editor_view_window(dur);
+                    let view_dur = (ve - vs).max(0.1);
+                    let max_start = (dur - view_dur).max(0.0);
+                    let center = frac * dur;
+                    self.editor_view_start = (center - view_dur * 0.5).clamp(0.0, max_start);
                 }
             }
             Action::DragGain => {
                 if let Some(ref mut pl) = self.player {
                     let g = (1.0 - ((my - (b.y + 56.0)) / 28.0)).clamp(0.0, 1.0) * 2.0;
                     pl.gain = g;
+                    pl.sync_audio(None);
+                }
+            }
+            Action::MasterGainSlider => {
+                if let Some(ref mut pl) = self.player {
+                    let g = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
+                    pl.gain = g.clamp(0.0, 2.0);
                     pl.sync_audio(None);
                 }
             }
@@ -3091,6 +3246,11 @@ impl UiState {
                 let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
                 self.compress_scroll = vfrac * self.compress_max_scroll;
                 self.compress_scroll_target = self.compress_scroll;
+            }
+            Action::ScrollBarEditorSide => {
+                let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
+                self.editor_sidebar_scroll = vfrac * self.editor_sidebar_max;
+                self.editor_sidebar_target = self.editor_sidebar_scroll;
             }
             _ => {}
         }
@@ -3269,29 +3429,61 @@ impl UiState {
             return;
         }
 
-        // Global UI shortcuts matching upstream 1:1
+        // Global UI & Editor shortcuts
         let ctrl = self.mods.control_key();
+        let shift = self.mods.shift_key();
         match &ev.logical_key {
             WKey::Named(NamedKey::Escape) => {
                 if self.confirm_delete.is_some() { self.confirm_delete = None; }
                 else if self.menu.is_some() { self.menu = None; }
+                else if self.editor_shortcuts_open { self.editor_shortcuts_open = false; }
                 else if self.mixer_open { self.mixer_open = false; }
                 else if self.fullscreen { self.execute(Action::ToggleFullscreen, canvas); }
                 else if self.page != Page::Library { self.execute(Action::Page(Page::Library), canvas); }
             }
             WKey::Named(NamedKey::Space) if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::PlayPause, canvas),
             WKey::Named(NamedKey::ArrowLeft) if matches!(self.page, Page::Viewer | Page::Editor) => {
-                if self.player.as_ref().is_some_and(|p| !p.playing) {
+                if shift {
+                    self.execute(Action::StepSec(-5.0), canvas);
+                } else if ctrl {
+                    self.execute(Action::StepSec(-1.0), canvas);
+                } else if self.player.as_ref().is_some_and(|p| !p.playing) {
                     self.execute(Action::StepFrame(-1), canvas);
                 } else {
                     self.execute(Action::StepSec(if self.page == Page::Editor { -1.0 } else { -5.0 }), canvas);
                 }
             }
             WKey::Named(NamedKey::ArrowRight) if matches!(self.page, Page::Viewer | Page::Editor) => {
-                if self.player.as_ref().is_some_and(|p| !p.playing) {
+                if shift {
+                    self.execute(Action::StepSec(5.0), canvas);
+                } else if ctrl {
+                    self.execute(Action::StepSec(1.0), canvas);
+                } else if self.player.as_ref().is_some_and(|p| !p.playing) {
                     self.execute(Action::StepFrame(1), canvas);
                 } else {
                     self.execute(Action::StepSec(if self.page == Page::Editor { 1.0 } else { 5.0 }), canvas);
+                }
+            }
+            WKey::Named(NamedKey::PageUp) if matches!(self.page, Page::Viewer | Page::Editor) => {
+                self.execute(Action::StepSec(-10.0), canvas);
+            }
+            WKey::Named(NamedKey::PageDown) if matches!(self.page, Page::Viewer | Page::Editor) => {
+                self.execute(Action::StepSec(10.0), canvas);
+            }
+            WKey::Named(NamedKey::Home) if self.page == Page::Editor => {
+                if let Some(ref mut pl) = self.player {
+                    let target = if (pl.pos - self.trim_a).abs() < 0.05 { 0.0 } else { self.trim_a };
+                    let dur = pl.duration;
+                    pl.seek(target);
+                    self.editor_ensure_visible(target, dur);
+                }
+            }
+            WKey::Named(NamedKey::End) if self.page == Page::Editor => {
+                if let Some(ref mut pl) = self.player {
+                    let target = if (pl.pos - self.trim_b).abs() < 0.05 { pl.duration } else { self.trim_b };
+                    let dur = pl.duration;
+                    pl.seek(target);
+                    self.editor_ensure_visible(target, dur);
                 }
             }
             WKey::Named(NamedKey::ArrowUp) => {
@@ -3349,15 +3541,104 @@ impl UiState {
                 }
                 (true, "b") if self.settings.sidebar => self.execute(Action::SetSidebar(true, !self.settings.sidebar_wide), canvas),
                 (true, "f") => { self.page = Page::Library; self.search_focus = true; }
-                (true, "z") => self.execute(Action::UndoDelete, canvas),
+                (true, "z") if shift && self.page == Page::Editor => self.execute(Action::EditorRedo, canvas),
+                (true, "y") if self.page == Page::Editor => self.execute(Action::EditorRedo, canvas),
+                (true, "z") => {
+                    if self.page == Page::Editor && !self.editor_undo.is_empty() {
+                        self.execute(Action::EditorUndo, canvas);
+                    } else {
+                        self.execute(Action::UndoDelete, canvas);
+                    }
+                }
                 (true, "s") if self.page == Page::Editor => self.execute(Action::CutSaveNew, canvas),
                 (false, "e") if self.page == Page::Viewer => {
                     if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
                         self.execute(Action::EditClip(p), canvas);
                     }
                 }
-                (false, ",") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::StepFrame(-1), canvas),
-                (false, ".") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::StepFrame(1), canvas),
+                // Frame-by-frame stepping (,/. = ±1 frame, Shift+,/. or </> = ±10 frames)
+                (false, ",") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    self.execute(Action::StepFrame(if shift { -10 } else { -1 }), canvas);
+                }
+                (false, ".") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    self.execute(Action::StepFrame(if shift { 10 } else { 1 }), canvas);
+                }
+                (false, "<") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::StepFrame(-10), canvas),
+                (false, ">") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::StepFrame(10), canvas),
+                // Pro NLE J / K / L shuttle scrubbing
+                (false, "k") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    if let Some(ref mut pl) = self.player {
+                        if pl.playing {
+                            pl.set_playing(false);
+                            pl.set_speed(1.0);
+                        } else {
+                            pl.set_speed(1.0);
+                            pl.set_playing(true);
+                        }
+                    }
+                }
+                (false, "l") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    if let Some(ref mut pl) = self.player {
+                        if !pl.playing || pl.speed < 0.0 {
+                            pl.set_speed(1.0);
+                            pl.set_playing(true);
+                        } else if pl.speed < 1.9 {
+                            pl.set_speed(2.0);
+                        } else if pl.speed < 3.9 {
+                            pl.set_speed(4.0);
+                        } else {
+                            pl.set_speed(4.0);
+                        }
+                    }
+                }
+                (false, "j") if matches!(self.page, Page::Viewer | Page::Editor) => {
+                    if let Some(ref mut pl) = self.player {
+                        if !pl.playing || pl.speed > 0.0 {
+                            pl.set_speed(-1.0);
+                            pl.set_playing(true);
+                        } else if pl.speed > -1.9 {
+                            pl.set_speed(-2.0);
+                        } else {
+                            pl.set_speed(-4.0);
+                        }
+                    }
+                }
+                // Mark clip start / end at current position
+                (false, "i") | (false, "[") if self.page == Page::Editor => {
+                    if shift {
+                        self.execute(Action::JumpToTrimStart, canvas);
+                    } else {
+                        self.execute(Action::SetTrimStartHere, canvas);
+                    }
+                }
+                (false, "o") | (false, "]") if self.page == Page::Editor => {
+                    if shift {
+                        self.execute(Action::JumpToTrimEnd, canvas);
+                    } else {
+                        self.execute(Action::SetTrimEndHere, canvas);
+                    }
+                }
+                (false, "p") if self.page == Page::Editor => self.execute(Action::PreviewTrim, canvas),
+                (false, "r") if self.page == Page::Editor => self.execute(Action::ResetTrim, canvas),
+                (false, "b") if self.page == Page::Editor => self.execute(Action::ToggleLoopSelection, canvas),
+                (false, "m") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::ToggleMute, canvas),
+                // Timeline zoom (+ / - / \)
+                (false, "+") | (false, "=") if self.page == Page::Editor => self.execute(Action::ZoomTimeline(1.5), canvas),
+                (false, "-") if self.page == Page::Editor => self.execute(Action::ZoomTimeline(1.0 / 1.5), canvas),
+                (false, "\\") if self.page == Page::Editor => self.execute(Action::ResetZoom, canvas),
+                (false, "?") | (false, "/") if self.page == Page::Editor => self.execute(Action::ToggleShortcuts, canvas),
+                // Number keys 0-9 jump to 0%..90% of video duration
+                (false, d) if matches!(self.page, Page::Viewer | Page::Editor) && d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                    let pct = (d.as_bytes()[0] - b'0') as f64 / 10.0;
+                    if let Some(ref mut pl) = self.player {
+                        let target = pl.duration * pct;
+                        let dur = pl.duration;
+                        pl.seek(target);
+                        if self.page == Page::Editor {
+                            self.editor_ensure_visible(target, dur);
+                        }
+                    }
+                }
                 (false, "f") if self.page == Page::Viewer => self.execute(Action::ToggleFullscreen, canvas),
                 _ => {}
             },
@@ -3597,7 +3878,8 @@ impl ApplicationHandler for UiApp {
                 } else {
                     // Only redraw on hover when the hovered hit target actually changed (saves 100% idle mouse CPU)
                     let cur_hit = self.state.hits.iter().rposition(|h| h.rect.has(mx, my));
-                    if cur_hit != self.state.last_hover_idx {
+                    let on_ed_tl = self.state.page == Page::Editor && self.state.track.has(mx, my);
+                    if cur_hit != self.state.last_hover_idx || on_ed_tl {
                         self.state.last_hover_idx = cur_hit;
                         self.dirty = true;
                     }
@@ -3607,9 +3889,9 @@ impl ApplicationHandler for UiApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 88.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.state.scale * 1.4,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 88.0, -y * 88.0),
+                    MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / self.state.scale * 1.4, -(p.y as f32) / self.state.scale * 1.4),
                 };
                 if let Some(m) = self.state.menu.as_mut() {
                     // The wheel moves the list, not the page below it.
@@ -3623,6 +3905,35 @@ impl ApplicationHandler for UiApp {
                     }
                     Page::Compress => {
                         self.state.compress_scroll_target = (self.state.compress_scroll_target + dy).clamp(0.0, self.state.compress_max_scroll);
+                    }
+                    Page::Editor => {
+                        let (mx, my) = self.state.mouse;
+                        if self.state.editor_sidebar_rect.has(mx, my) {
+                            self.state.editor_sidebar_target = (self.state.editor_sidebar_target + dy).clamp(0.0, self.state.editor_sidebar_max);
+                        } else if self.state.track.grow(10.0).has(mx, my) || self.state.editor_pan_bar.grow(8.0).has(mx, my) {
+                            if let Some(dur) = self.state.player.as_ref().map(|p| p.duration) {
+                                if self.state.mods.shift_key() || dx.abs() > dy.abs() {
+                                    // Horizontal pan along zoomed timeline
+                                    let (vs, ve) = self.state.editor_view_window(dur);
+                                    let span = (ve - vs).max(0.1);
+                                    let shift_px = if dx.abs() > dy.abs() { dx } else { dy };
+                                    let dt = (shift_px as f64 / self.state.track.w.max(1.0) as f64) * span * 1.4;
+                                    self.state.editor_view_start = (self.state.editor_view_start + dt).clamp(0.0, (dur - span).max(0.0));
+                                } else if dy.abs() > 0.1 {
+                                    // Smooth wheel zoom anchored to mouse cursor position on timeline
+                                    let anchor = self.state.editor_x_to_time(self.state.track, mx, dur);
+                                    let factor = if dy < 0.0 { 1.28 } else { 1.0 / 1.28 };
+                                    self.state.editor_zoom_around(factor, anchor);
+                                }
+                            }
+                        } else if dy.abs() > 0.1 {
+                            // Mouse wheel over preview steps frame-by-frame (or ±1s with Shift)
+                            if self.state.mods.shift_key() {
+                                self.state.execute(Action::StepSec(if dy < 0.0 { 1.0 } else { -1.0 }), &self.canvas);
+                            } else {
+                                self.state.execute(Action::StepFrame(if dy < 0.0 { 1 } else { -1 }), &self.canvas);
+                            }
+                        }
                     }
                     _ => {}
                 } }
@@ -3683,22 +3994,48 @@ impl ApplicationHandler for UiApp {
                                 Action::SeekBar
                                     | Action::DragTrimA
                                     | Action::DragTrimB
+                                    | Action::DragTrimRegion
+                                    | Action::DragTimelinePan
                                     | Action::DragGain
+                                    | Action::MasterGainSlider
                                     | Action::PartGainSlider(_)
                                     | Action::QualitySlider
                                     | Action::MicVolSlider
-                                                            | Action::KeyLengthSlider(_)
+                                    | Action::KeyLengthSlider(_)
                                     | Action::ScrollBarLib
                                     | Action::ScrollBarSet
                                     | Action::ScrollBarCompress
+                                    | Action::ScrollBarEditorSide
                             ) {
-                                if matches!(act, Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
+                                if matches!(act, Action::MasterGainSlider | Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
-                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress) {
+                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress | Action::ScrollBarEditorSide) {
                                     self.state.drag_bar = rect;
+                                } else if matches!(act, Action::DragTimelinePan) {
+                                    self.state.drag_bar = self.state.editor_pan_bar;
                                 } else {
                                     self.state.drag_bar = self.state.track;
+                                }
+                                // Capture drag anchors & playback state so handles never jump on grab and playback never fights drags
+                                self.state.drag_anchor_mx = mx;
+                                self.state.drag_anchor_a = self.state.trim_a;
+                                self.state.drag_anchor_b = self.state.trim_b;
+                                self.state.drag_anchor_view = self.state.editor_view_start;
+                                if matches!(act, Action::SeekBar | Action::DragTrimA | Action::DragTrimB | Action::DragTrimRegion) {
+                                    if let Some((dur, was_playing)) = self.state.player.as_ref().map(|p| (p.duration, p.playing)) {
+                                        self.state.drag_was_playing = was_playing;
+                                        let click_t = if self.state.page == Page::Editor {
+                                            self.state.editor_x_to_time(self.state.track, mx, dur)
+                                        } else {
+                                            ((mx - self.state.track.x) / self.state.track.w.max(1.0)).clamp(0.0, 1.0) as f64 * dur
+                                        };
+                                        self.state.drag_anchor_t = match act {
+                                            Action::DragTrimA => click_t - self.state.trim_a,
+                                            Action::DragTrimB => click_t - self.state.trim_b,
+                                            _ => click_t,
+                                        };
+                                    }
                                 }
                                 self.state.dragging = Some(act);
                                 self.state.apply_drag(mx, my, &self.canvas);
@@ -3711,11 +4048,24 @@ impl ApplicationHandler for UiApp {
                         if let Some(d) = self.state.dragging.take() {
                             if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                 self.state.save_settings();
-                            } else if matches!(d, Action::SeekBar | Action::DragTrimA | Action::DragTrimB) {
-                                // Land on exact frame when finishing a fast keyframe scrub
+                            } else if matches!(d, Action::DragTrimA | Action::DragTrimB | Action::DragTrimRegion) {
+                                if (self.state.trim_a - self.state.drag_anchor_a).abs() > 0.002
+                                    || (self.state.trim_b - self.state.drag_anchor_b).abs() > 0.002
+                                {
+                                    let (oa, ob) = (self.state.drag_anchor_a, self.state.drag_anchor_b);
+                                    self.state.editor_push_undo(oa, ob);
+                                }
                                 if let Some(ref mut pl) = self.state.player {
                                     let t = pl.pos;
                                     pl.seek(t);
+                                }
+                            } else if matches!(d, Action::SeekBar) {
+                                if let Some(ref mut pl) = self.state.player {
+                                    let t = pl.pos;
+                                    pl.seek(t);
+                                    if self.state.drag_was_playing {
+                                        pl.set_playing(true);
+                                    }
                                 }
                             }
                         } else if let Some((rect, act)) = self.state.pressed.take() {
@@ -3793,9 +4143,11 @@ impl ApplicationHandler for UiApp {
             self.state.poll_daemon();
         }
         let mut video_playing = false;
+        let mut video_seeking = false;
         let mut video_fps = 60.0f64;
         if let Some(ref mut pl) = self.state.player {
             video_playing = pl.playing;
+            video_seeking = pl.is_seeking();
             video_fps = pl.fps.max(1.0);
             if pl.tick() {
                 redraw = true;
@@ -3804,12 +4156,14 @@ impl ApplicationHandler for UiApp {
         if self.state.mo.busy || self.state.scale_dirty {
             redraw = true;
         }
-        let min_gap_us = if video_playing { 1_000 } else { 4_000 };
+        let min_gap_us = if video_playing || video_seeking { 1_000 } else { 4_000 };
         if redraw && self.last_redraw.elapsed() >= Duration::from_micros(min_gap_us) {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
         let wait_ms = if video_playing {
             (1000.0 / (video_fps * 2.0)).clamp(1.0, 4.0) as u64
+        } else if video_seeking {
+            2
         } else if self.dirty || self.state.mo.busy || self.state.dragging.is_some() {
             4
         } else {
@@ -3884,11 +4238,14 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
         let dur = st.player.as_ref().map_or(5.0, |p| p.duration);
         st.trim_a = dur * 0.15;
         st.trim_b = dur * 0.85;
-        st.waveform = media::waveform(&first, 120);
-        st.strip = media::strip(&first, 180, STRIP);
-        st.mixer_open = true;
+        st.waveform = media::waveform(&first, WAVEFORM_BINS);
+        st.strip = media::strip(&first, 160, STRIP);
+        st.mixer_open = false;
         st.draw(&mut canvas);
         let _ = canvas.save_png(&out_dir.join("editor.png"));
+        st.mixer_open = true;
+        st.draw(&mut canvas);
+        let _ = canvas.save_png(&out_dir.join("editor-mixer.png"));
         st.mixer_open = false;
         st.player = None;
     }
@@ -4483,6 +4840,225 @@ mod tests {
         st.execute(Action::UndoDelete, &canvas);
         assert!(clip.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_mp4(path: &Path, secs: u32, fps: u32) {
+        let dur_s = secs.to_string();
+        let rate_s = format!("testsrc2=size=320x180:rate={fps}:duration={secs}");
+        let gop_s = (fps * 3).to_string(); // 3-second GOP so mid-GOP scrubbing is genuinely tested!
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", &rate_s,
+                "-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={dur_s}"),
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", &gop_s, "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "96k",
+            ])
+            .arg(path)
+            .status()
+            .expect("ffmpeg must be installed for editor video tests");
+        assert!(st.success(), "ffmpeg failed creating synthetic clip");
+    }
+
+    fn wait_seek_land(pl: &mut Player, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            pl.tick();
+            if !pl.is_seeking() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn editor_exact_scrub_and_frame_step() {
+        let dir = std::env::temp_dir().join(format!("quantize-ed-scrub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("scrub_test.mp4");
+        make_test_mp4(&clip, 5, 30);
+
+        let mut pl = Player::open(&clip, 0.0).expect("Player::open failed");
+        pl.set_playing(false);
+
+        // 1. Mid-GOP scrub (GOP is 3s = 90 frames; 1.73s is right in the middle of GOP 0!)
+        // Must land within ±1.5 frames of 1.73s (NEVER snapping back to keyframe 0.0s!)
+        pl.scrub(1.73);
+        wait_seek_land(&mut pl, 1500);
+        let pts_mid = pl.cur_frame_pts();
+        assert!((pts_mid - 1.73).abs() <= 0.06, "mid-GOP scrub landed at {pts_mid:.4}s instead of ~1.73s");
+
+        // 2. Forward sequential scrub inside the same GOP (fast-path)
+        pl.scrub(2.30);
+        wait_seek_land(&mut pl, 1500);
+        let pts_fwd = pl.cur_frame_pts();
+        assert!((pts_fwd - 2.30).abs() <= 0.06, "forward scrub landed at {pts_fwd:.4}s instead of ~2.30s");
+
+        // 3. Scrub right to EOF (4.98s on 5s clip): must show true final frame, NEVER wrap to 0.0s!
+        pl.loop_a = 0.0;
+        pl.loop_b = 4.98;
+        pl.scrub(4.98);
+        wait_seek_land(&mut pl, 1500);
+        let pts_end = pl.cur_frame_pts();
+        assert!(pts_end >= 4.75, "EOF scrub wrapped or missed final frame: landed at {pts_end:.4}s");
+
+        // 4. Frame-by-frame stepping: +1f x 5 strictly increases, -1f x 5 strictly decreases!
+        pl.seek(1.50);
+        wait_seek_land(&mut pl, 1500);
+        let mut prev = pl.cur_frame_pts();
+        for step in 1..=5 {
+            pl.step_frame(1);
+            wait_seek_land(&mut pl, 1500);
+            let cur = pl.cur_frame_pts();
+            assert!(cur > prev + 0.01 && cur - prev < 0.07, "step +{step}f jumped from {prev:.4} to {cur:.4}");
+            prev = cur;
+        }
+        for step in 1..=5 {
+            pl.step_frame(-1);
+            wait_seek_land(&mut pl, 1500);
+            let cur = pl.cur_frame_pts();
+            assert!(cur < prev - 0.01 && prev - cur < 0.07, "step -{step}f jumped from {prev:.4} to {cur:.4}");
+            prev = cur;
+        }
+
+        drop(pl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_layout_handles_marking_keyboard_and_zoom() {
+        let dir = std::env::temp_dir().join(format!("quantize-ed-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Editor Test Clip.mp4");
+        make_test_mp4(&clip, 10, 30);
+
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, folder: dir.clone(), ..Default::default() };
+        st.open_clip(clip.clone(), true);
+        st.player.as_mut().unwrap().set_playing(false);
+        st.trim_a = 2.0;
+        st.trim_b = 8.0;
+        st.waveform = vec![0.4; WAVEFORM_BINS];
+
+        // 1. Layout check across all window sizes and sidebar configurations (zero button overlap, all inside main_area)
+        for (w, h, k) in [(880, 560, 1.0), (1120, 683, 1.0), (1280, 773, 1.0), (3440, 1440, 1.5)] {
+            let mut c = Canvas::new(w, h, k);
+            st.resize(w, h, k);
+            for (sidebar, wide, col) in [(true, true, true), (true, false, true), (false, false, false)] {
+                st.settings.sidebar = sidebar;
+                st.settings.sidebar_wide = wide;
+                st.settings.column = col;
+                st.draw(&mut c);
+                let main = st.main_area();
+                let what = format!("Editor {w}x{h} sb={sidebar} wide={wide} col={col}");
+                // Check non-layered button controls (exclude layered timeline regions & video play overlay)
+                let btns: Vec<(&Action, R)> = st
+                    .hits
+                    .iter()
+                    .filter(|h| {
+                        h.rect.x > 0.0
+                            && h.rect.h > 0.0
+                            && !matches!(
+                                h.action,
+                                Action::SeekBar | Action::DragTrimA | Action::DragTrimB | Action::DragTrimRegion | Action::DragTimelinePan
+                            )
+                            && !(h.action == Action::PlayPause && h.rect.h > 60.0)
+                    })
+                    .map(|h| (&h.action, h.rect))
+                    .collect();
+                for (i, (act_a, a)) in btns.iter().enumerate() {
+                    assert!(a.x >= main.x - 0.5 && a.right() <= main.right() + 0.5, "{what}: {act_a:?} {a:?} outside {main:?}");
+                    assert!(a.y >= main.y - 48.0 && a.bottom() <= main.bottom() + 0.5, "{what}: {act_a:?} {a:?} vertically outside {main:?}");
+                    for (act_b, b) in &btns[..i] {
+                        let apart = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5 || a.bottom() <= b.y + 0.5 || b.bottom() <= a.y + 0.5;
+                        assert!(apart, "{what}: {act_a:?} {a:?} overlaps {act_b:?} {b:?}");
+                    }
+                }
+
+                // 2. Verify TrimA and TrimB handles win hit-testing over SeekBar at top, middle, AND bottom of the timeline!
+                let dur = st.player.as_ref().unwrap().duration;
+                let ax = st.editor_time_to_x(st.track, st.trim_a, dur);
+                let bx = st.editor_time_to_x(st.track, st.trim_b, dur);
+                for frac_y in [0.15f32, 0.5, 0.85] {
+                    let y = st.track.y + st.track.h * frac_y;
+                    let hit_a = st.hits.iter().rev().find(|h| h.rect.has(ax - 2.0, y)).map(|h| h.action.clone());
+                    let hit_b = st.hits.iter().rev().find(|h| h.rect.has(bx + 2.0, y)).map(|h| h.action.clone());
+                    assert_eq!(hit_a, Some(Action::DragTrimA), "{what}: DragTrimA covered at y-frac {frac_y}");
+                    assert_eq!(hit_b, Some(Action::DragTrimB), "{what}: DragTrimB covered at y-frac {frac_y}");
+                }
+            }
+        }
+
+        // 3. Test "Start here" and "End here" actions, Undo/Redo, and Reset
+        let c = Canvas::new(1280, 773, 1.0);
+        st.resize(1280, 773, 1.0);
+        st.player.as_mut().unwrap().seek(3.25);
+        st.execute(Action::SetTrimStartHere, &c);
+        assert!((st.trim_a - 3.25).abs() < 0.02);
+        st.player.as_mut().unwrap().seek(7.50);
+        st.execute(Action::SetTrimEndHere, &c);
+        assert!((st.trim_b - 7.50).abs() < 0.02);
+        assert_eq!(st.editor_undo.len(), 2);
+
+        // Undo reverts trim_b back to 8.0, Redo restores 7.50
+        st.execute(Action::EditorUndo, &c);
+        assert!((st.trim_b - 8.0).abs() < 0.02);
+        st.execute(Action::EditorRedo, &c);
+        assert!((st.trim_b - 7.50).abs() < 0.02);
+
+        // Reset restores 0..duration
+        st.execute(Action::ResetTrim, &c);
+        assert!(st.trim_a < 0.01 && (st.trim_b - st.player.as_ref().unwrap().duration).abs() < 0.05);
+
+        // 4. Test Zoom & Pan math
+        st.player.as_mut().unwrap().seek(5.0);
+        st.execute(Action::ZoomTimeline(2.0), &c);
+        assert!((st.editor_zoom - 2.0).abs() < 0.01);
+        let (vs, ve) = st.editor_view_window(st.player.as_ref().unwrap().duration);
+        assert!(vs > 0.5 && ve < 9.5 && ((ve - vs) - 5.0).abs() < 0.2);
+        st.execute(Action::ResetZoom, &c);
+        assert!((st.editor_zoom - 1.0).abs() < 0.01);
+
+        // 5. Test DragTrimA, DragTrimB, and DragTrimRegion (with Shift fine-drag!)
+        st.trim_a = 2.0;
+        st.trim_b = 6.0;
+        let mut draw_c = Canvas::new(1280, 773, 1.0);
+        st.draw(&mut draw_c);
+        let tl = st.track;
+        st.drag_bar = tl;
+        st.dragging = Some(Action::DragTrimRegion);
+        st.drag_anchor_a = 2.0;
+        st.drag_anchor_b = 6.0;
+        st.drag_anchor_t = 4.0;
+        st.drag_anchor_mx = st.editor_time_to_x(tl, 4.0, 10.0);
+        let target_x = st.editor_time_to_x(tl, 5.5, 10.0);
+        st.apply_drag(target_x, tl.y + 30.0, &draw_c);
+        assert!((st.trim_a - 3.5).abs() < 0.1 && (st.trim_b - 7.5).abs() < 0.1, "DragTrimRegion failed: ({}, {})", st.trim_a, st.trim_b);
+
+        // Fine drag with Shift held moves 0.2x
+        st.mods = ModifiersState::SHIFT;
+        st.dragging = Some(Action::DragTrimA);
+        st.drag_anchor_a = st.trim_a;
+        st.drag_anchor_mx = st.editor_time_to_x(tl, st.trim_a, 10.0);
+        let dx_1s = st.editor_time_to_x(tl, st.trim_a + 1.0, 10.0);
+        st.apply_drag(dx_1s, tl.y + 30.0, &draw_c);
+        assert!((st.trim_a - (st.drag_anchor_a + 0.2)).abs() < 0.05, "Shift fine-drag failed: {}", st.trim_a);
+        st.mods = ModifiersState::empty();
+        st.dragging = None;
+
+        // 6. Test Speed cycle & Loop toggle & Shortcuts overlay
+        st.execute(Action::CycleSpeed, &c);
+        assert!((st.player.as_ref().unwrap().speed - 2.0).abs() < 0.01);
+        st.execute(Action::ToggleLoopSelection, &c);
+        assert!(!st.player.as_ref().unwrap().loop_selection);
+        st.execute(Action::ToggleShortcuts, &c);
+        assert!(st.editor_shortcuts_open);
+        st.draw(&mut draw_c);
+
+        st.player = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

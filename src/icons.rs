@@ -6,7 +6,17 @@
 pub const ADJUSTMENTS_HORIZONTAL: &str = "M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 6l8 0 M16 6l4 0 M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 12l2 0 M10 12l10 0 M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 18l11 0 M19 18l1 0";
 pub const ALERT_TRIANGLE: &str = "M12 9v4 M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z M12 16h.01";
 pub const ARROW_BACK_UP: &str = "M9 14l-4 -4l4 -4 M5 10h11a4 4 0 1 1 0 8h-1";
+pub const ARROW_FORWARD_UP: &str = "M15 14l4 -4l-4 -4 M19 10h-11a4 4 0 1 0 0 8h1";
 pub const ARROW_LEFT: &str = "M5 12l14 0 M5 12l6 6 M5 12l6 -6";
+pub const CHEVRON_LEFT: &str = "M15 6l-6 6l6 6";
+pub const CHEVRON_RIGHT: &str = "M9 6l6 6l-6 6";
+pub const CHEVRONS_LEFT: &str = "M11 7l-5 5l5 5 M17 7l-5 5l5 5";
+pub const CHEVRONS_RIGHT: &str = "M7 7l5 5l-5 5 M13 7l5 5l-5 5";
+pub const TRIM_START: &str = "M5 5v14 M9 12h10 M15 8l4 4l-4 4";
+pub const TRIM_END: &str = "M19 5v14 M5 12h10 M11 8l4 4l-4 4";
+pub const REPEAT: &str = "M4 12v-3a3 3 0 0 1 3 -3h13 M17 3l3 3l-3 3 M20 12v3a3 3 0 0 1 -3 3h-13 M7 21l-3 -3l3 -3";
+pub const ZOOM_IN: &str = "M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0 M7 10l6 0 M10 7l0 6 M21 21l-6 -6";
+pub const ZOOM_OUT: &str = "M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0 M7 10l6 0 M21 21l-6 -6";
 pub const BELL: &str = "M10 5a2 2 0 1 1 4 0a7 7 0 0 1 4 6v3a4 4 0 0 0 2 3h-16a4 4 0 0 0 2 -3v-3a7 7 0 0 1 4 -6 M9 17v1a3 3 0 0 0 6 0v-1";
 pub const CALENDAR: &str = "M4 7a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12z M16 3v4 M8 3v4 M4 11h16 M11 15h1 M12 15v3";
 pub const CHART_BAR: &str = "M3 13a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z M15 9a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z M9 5a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z M4 20h14";

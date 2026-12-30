@@ -108,7 +108,11 @@ extern "C" {
     fn oc_vplay_open(path: *const c_char) -> *mut OcVPlayOpaque;
     fn oc_vplay_hw_name(vp: *mut OcVPlayOpaque) -> *const c_char;
     fn oc_vplay_set_loop(vp: *mut OcVPlayOpaque, loop_a: f64, loop_b: f64);
+    fn oc_vplay_set_playing(vp: *mut OcVPlayOpaque, playing: c_int);
     fn oc_vplay_seek(vp: *mut OcVPlayOpaque, target_s: f64, exact: c_int);
+    fn oc_vplay_step_forward(vp: *mut OcVPlayOpaque, out_pts: *mut f64) -> c_int;
+    fn oc_vplay_cur_pts(vp: *mut OcVPlayOpaque) -> f64;
+    fn oc_vplay_is_seeking(vp: *mut OcVPlayOpaque) -> c_int;
     fn oc_vplay_advance(vp: *mut OcVPlayOpaque, clock_s: f64) -> c_int;
     fn oc_vplay_lock_frame(vp: *mut OcVPlayOpaque, out: *mut OcVFrameView) -> c_int;
     fn oc_vplay_unlock_frame(vp: *mut OcVPlayOpaque);
@@ -734,6 +738,7 @@ pub struct Player {
     pub fps: f64,
     pub hw_decoder: String,
     pub playing: bool,
+    pub speed: f64,
     pub pos: f64,
     pub volume: f32,
     pub muted: bool,
@@ -746,10 +751,13 @@ pub struct Player {
     pub track_count: usize,
     /// A clip with the track layout of Quantize, whose full mix is known.
     own_parts: bool,
+    pub loop_selection: bool,
     pub loop_a: f64,
     pub loop_b: f64,
     pub frame: Option<Img>,
     last_tick: Instant,
+    last_rev_seek: Instant,
+    sync_pos_on_land: bool,
     audio: *mut OcAudioOutOpaque,
     /// The thread that decodes the audio puts its result here, and only touches `audio` while `Some`.
     loading: Arc<Loading>,
@@ -888,6 +896,7 @@ impl Player {
             fps: if fps.is_finite() && fps > 1.0 { fps } else { 60.0 },
             hw_decoder,
             playing: true,
+            speed: 1.0,
             pos: 0.0,
             volume,
             muted: false,
@@ -899,10 +908,13 @@ impl Player {
             part_codecs,
             track_count,
             own_parts: quantize_parts >= 2,
+            loop_selection: true,
             loop_a: 0.0,
             loop_b: dur,
             frame: None,
             last_tick: Instant::now(),
+            last_rev_seek: Instant::now(),
+            sync_pos_on_land: false,
             audio,
             loading,
             audio_on: false,
@@ -975,62 +987,164 @@ impl Player {
         (self.audio_on, self.parts_on) = (true, true);
     }
 
+    pub fn effective_loop(&self) -> (f64, f64) {
+        if self.loop_selection {
+            (self.loop_a.clamp(0.0, self.duration), self.loop_b.clamp(0.0, self.duration))
+        } else {
+            (0.0, self.duration)
+        }
+    }
+
     pub fn sync_audio(&self, seek: Option<f64>) {
+        let (eff_a, eff_b) = self.effective_loop();
+        let normal_speed = (self.speed - 1.0).abs() < 0.01;
         if !self.video.is_null() {
-            unsafe { oc_vplay_set_loop(self.video, self.loop_a, self.loop_b) };
+            unsafe {
+                oc_vplay_set_loop(self.video, eff_a, eff_b);
+                oc_vplay_set_playing(self.video, (self.playing && self.speed > 0.0) as c_int);
+            }
         }
         if self.audio.is_null() { return; }
         let vol = if self.muted { 0.0 } else { self.volume };
+        let audio_playing = self.playing && normal_speed;
         unsafe {
             for k in 0..crate::audio::MAX_PARTS {
                 oc_audio_out_set_part_gain(self.audio, k as c_int, self.part_gains[k]);
             }
             oc_audio_out_control(
                 self.audio,
-                self.playing as c_int,
+                audio_playing as c_int,
                 seek.unwrap_or(-1.0),
                 vol,
                 self.gain,
                 self.part_gains[0],
                 self.part_gains[1],
                 self.part_gains[2],
-                self.loop_a,
-                self.loop_b,
+                eff_a,
+                eff_b,
             );
         }
     }
 
     pub fn set_playing(&mut self, p: bool) {
+        let (eff_a, eff_b) = self.effective_loop();
+        let mut need_seek = false;
+        if p && self.speed > 0.0 && eff_b > eff_a + 0.05 && self.pos >= eff_b - 0.04 {
+            self.pos = eff_a;
+            need_seek = true;
+        }
         self.playing = p;
+        if !p && self.speed < 0.0 {
+            self.speed = 1.0;
+        }
         self.last_tick = Instant::now();
+        self.sync_pos_on_land = false;
         self.sync_audio(Some(self.pos));
+        if need_seek && !self.video.is_null() {
+            unsafe { oc_vplay_seek(self.video, self.pos, 1) };
+        }
     }
 
-    /// Exact frame seek (click on seek bar, release trim handle, or frame step).
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(-8.0, 8.0);
+        self.last_tick = Instant::now();
+        self.sync_audio(Some(self.pos));
+        if self.playing && self.speed > 0.0 && !self.video.is_null() {
+            unsafe { oc_vplay_seek(self.video, self.pos, 1) };
+        }
+    }
+
+    pub fn set_loop_selection(&mut self, on: bool) {
+        self.loop_selection = on;
+        self.sync_audio(None);
+    }
+
+    /// Exact frame seek (click on seek bar, drag trim handles, release handle, or jump).
     pub fn seek(&mut self, t: f64) {
         self.pos = t.clamp(0.0, self.duration);
         self.last_tick = Instant::now();
+        self.sync_pos_on_land = false;
         self.sync_audio(Some(self.pos));
         if !self.video.is_null() {
             unsafe { oc_vplay_seek(self.video, self.pos, 1) };
         }
     }
 
-    /// Instant keyframe-aligned scrub while dragging seek bar or trim handles.
+    /// Exact-frame interactive scrub while dragging seek bar or trim handles.
+    /// Pauses playback so the preview follows the cursor accurately without fighting the clock.
     pub fn scrub(&mut self, t: f64) {
+        self.playing = false;
+        if self.speed < 0.0 {
+            self.speed = 1.0;
+        }
         self.pos = t.clamp(0.0, self.duration);
         self.last_tick = Instant::now();
+        self.sync_pos_on_land = false;
         self.sync_audio(Some(self.pos));
         if !self.video.is_null() {
-            unsafe { oc_vplay_seek(self.video, self.pos, 0) };
+            unsafe { oc_vplay_seek(self.video, self.pos, 1) };
         }
+    }
+
+    /// Current displayed frame PTS, or `self.pos` if no frame decoded yet.
+    pub fn cur_frame_pts(&self) -> f64 {
+        if !self.video.is_null() {
+            let p = unsafe { oc_vplay_cur_pts(self.video) };
+            if p >= 0.0 && p.is_finite() {
+                return p;
+            }
+        }
+        self.pos
+    }
+
+    /// True while a background seek/scrub/step frame is still decoding.
+    pub fn is_seeking(&self) -> bool {
+        !self.video.is_null() && unsafe { oc_vplay_is_seeking(self.video) != 0 }
     }
 
     /// Step forward or backward by `delta` native video frames (pauses playback automatically).
     pub fn step_frame(&mut self, delta: i32) {
         self.playing = false;
+        if self.speed < 0.0 {
+            self.speed = 1.0;
+        }
         let step = 1.0 / self.fps.max(1.0);
-        let next = (self.pos + delta as f64 * step).clamp(0.0, (self.duration - step * 0.25).max(0.0));
+        if delta == 1 && !self.video.is_null() {
+            self.sync_audio(None);
+            let mut next_pts = 0.0;
+            if unsafe { oc_vplay_step_forward(self.video, &mut next_pts) } != 0 {
+                self.pos = next_pts.clamp(0.0, self.duration);
+                self.last_tick = Instant::now();
+                self.sync_pos_on_land = false;
+                self.sync_audio(Some(self.pos));
+                return;
+            }
+            let cur = self.cur_frame_pts();
+            let target = (cur + step).clamp(0.0, self.duration);
+            self.pos = target;
+            self.last_tick = Instant::now();
+            self.sync_pos_on_land = true;
+            self.sync_audio(Some(self.pos));
+            unsafe { oc_vplay_seek(self.video, target, 1) };
+            return;
+        }
+        if delta == -1 && !self.video.is_null() {
+            let cur = self.cur_frame_pts();
+            let target = (cur - 0.0005).max(0.0);
+            self.pos = (cur - step).max(0.0);
+            self.last_tick = Instant::now();
+            self.sync_pos_on_land = true;
+            self.sync_audio(Some(self.pos));
+            if cur <= 0.001 {
+                self.pos = 0.0;
+                unsafe { oc_vplay_seek(self.video, 0.0, 1) };
+            } else {
+                unsafe { oc_vplay_seek(self.video, target, 2) };
+            }
+            return;
+        }
+        let cur = self.cur_frame_pts();
+        let next = (cur + delta as f64 * step).clamp(0.0, (self.duration - step * 0.25).max(0.0));
         self.seek(next);
     }
 
@@ -1044,12 +1158,33 @@ impl Player {
             self.take_loaded();
         }
 
+        let (eff_a, eff_b) = self.effective_loop();
+        let normal_speed = (self.speed - 1.0).abs() < 0.01;
+
         if self.playing {
-            if self.audio_on {
+            if self.speed < 0.0 {
+                // Reverse shuttle (J key): step smoothly backwards and refresh preview at ~25Hz
+                self.pos = (self.pos + dt * self.speed).max(0.0);
+                changed = true;
+                if self.pos <= 0.001 {
+                    self.pos = 0.0;
+                    self.playing = false;
+                    self.speed = 1.0;
+                    self.sync_audio(Some(0.0));
+                    if !self.video.is_null() {
+                        unsafe { oc_vplay_seek(self.video, 0.0, 1) };
+                    }
+                } else if self.last_rev_seek.elapsed() >= std::time::Duration::from_millis(38) {
+                    self.last_rev_seek = Instant::now();
+                    if !self.video.is_null() {
+                        unsafe { oc_vplay_seek(self.video, self.pos, 1) };
+                    }
+                }
+            } else if normal_speed && self.audio_on {
                 let apos = unsafe { oc_audio_out_pos(self.audio) };
                 if apos.is_finite() && apos >= 0.0 && apos <= self.duration + 0.1 {
                     if (apos - self.pos).abs() > 0.001 {
-                        self.pos = apos.clamp(self.loop_a, self.loop_b.max(self.loop_a));
+                        self.pos = apos.clamp(0.0, self.duration);
                         changed = true;
                     }
                 } else {
@@ -1057,14 +1192,14 @@ impl Player {
                     changed = true;
                 }
             } else {
-                self.pos += dt;
+                self.pos += dt * self.speed;
                 changed = true;
             }
-            if self.pos >= self.loop_b {
-                self.pos = self.loop_a;
+            if self.speed > 0.0 && self.pos >= eff_b {
+                self.pos = eff_a;
                 self.sync_audio(Some(self.pos));
                 if !self.video.is_null() {
-                    unsafe { oc_vplay_seek(self.video, self.loop_a, 1) };
+                    unsafe { oc_vplay_seek(self.video, eff_a, 1) };
                 }
                 changed = true;
             }
@@ -1073,6 +1208,13 @@ impl Player {
         if !self.video.is_null() {
             let popped = unsafe { oc_vplay_advance(self.video, self.pos) } != 0;
             if popped {
+                if self.sync_pos_on_land && !self.playing {
+                    let p = unsafe { oc_vplay_cur_pts(self.video) };
+                    if p >= 0.0 && p.is_finite() {
+                        self.pos = p.clamp(0.0, self.duration);
+                    }
+                    self.sync_pos_on_land = false;
+                }
                 changed = true;
             }
         }

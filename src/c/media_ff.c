@@ -944,7 +944,9 @@ typedef struct {
     pthread_cond_t cond_frame;
 
     int quit;
+    int playing;
     int seek_pending;
+    int seek_fresh;
     double seek_target;
     int seek_exact;
     double loop_a;
@@ -1119,15 +1121,50 @@ static int vplay_store_frame(OcVFrame *dst, const AVFrame *src, double pts, stru
     return 0;
 }
 
+static int vplay_push_frame(OcVPlay *vp, const AVFrame *fr, AVFrame *sw_fr, double pts, struct SwsContext **sws_fb, int *decoded_any) {
+    const AVFrame *use = fr;
+    if (vp->hw_pix_fmt != AV_PIX_FMT_NONE && fr->format == vp->hw_pix_fmt) {
+        av_frame_unref(sw_fr);
+        if (av_hwframe_transfer_data(sw_fr, fr, 0) != 0) return 0;
+        sw_fr->color_range = fr->color_range;
+        sw_fr->colorspace = fr->colorspace;
+        use = sw_fr;
+    }
+
+    pthread_mutex_lock(&vp->lock);
+    while (!vp->quit && !vp->seek_pending && vp->q_count >= OC_VQUEUE_CAP) {
+        pthread_cond_wait(&vp->cond_space, &vp->lock);
+    }
+    int pushed = 0;
+    if (!vp->quit && !vp->seek_pending) {
+        int tail = (vp->q_head + vp->q_count) % OC_VQUEUE_CAP;
+        uint64_t ser = ++vp->next_serial;
+        if (vplay_store_frame(&vp->q[tail], use, pts, sws_fb, ser) == 0) {
+            vp->q_count++;
+            *decoded_any = 1;
+            pushed = 1;
+            pthread_cond_broadcast(&vp->cond_frame);
+        }
+    }
+    pthread_mutex_unlock(&vp->lock);
+    return pushed;
+}
+
 static void *vplay_thread_main(void *arg) {
     OcVPlay *vp = (OcVPlay *)arg;
     AVStream *st = vp->fmt->streams[vp->vidx];
     AVPacket *pkt = av_packet_alloc();
     AVFrame *fr = av_frame_alloc();
     AVFrame *sw_fr = av_frame_alloc();
+    AVFrame *held_fr = av_frame_alloc();
     struct SwsContext *sws_fb = NULL;
     int decoded_any = 0;
+    int dec_valid = 0;
+    double dec_pts = 0.0;
+    int seek_mode = 0;       /* 0 = none/keyframe, 1 = exact >= target-half_f, 2 = exact last frame < target */
     double skip_until = -1.0;
+    int has_held = 0;
+    double held_pts = 0.0;
 
     while (1) {
         pthread_mutex_lock(&vp->lock);
@@ -1142,6 +1179,8 @@ static void *vplay_thread_main(void *arg) {
         double seek_t = vp->seek_target;
         int seek_exact = vp->seek_exact;
         double loop_a = vp->loop_a;
+        int is_playing = vp->playing;
+        int was_eof = vp->eof;
         if (do_seek) {
             vp->seek_pending = 0;
             vp->q_head = 0;
@@ -1151,50 +1190,107 @@ static void *vplay_thread_main(void *arg) {
         pthread_mutex_unlock(&vp->lock);
 
         if (do_seek) {
-            int64_t ts = (int64_t)(seek_t * (double)AV_TIME_BASE);
-            if (ts < 0) ts = 0;
-            av_seek_frame(vp->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
-            avcodec_flush_buffers(vp->dec);
-            skip_until = seek_exact ? (seek_t - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0)) : -1.0;
+            av_frame_unref(held_fr);
+            has_held = 0;
+            double half_f = 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0);
+            /* Forward fast-path: if exact target is shortly ahead of our decoder state, keep decoding forward without flushing! */
+            int forward_fast = (seek_exact == 1 && !was_eof && dec_valid &&
+                                seek_t > dec_pts + half_f * 0.5 &&
+                                seek_t <= dec_pts + 2.5);
+            if (!forward_fast) {
+                double seek_anchor = (seek_exact == 2) ? (seek_t - 0.05) : seek_t;
+                int64_t ts = (int64_t)(seek_anchor * (double)AV_TIME_BASE);
+                if (ts < 0) ts = 0;
+                av_seek_frame(vp->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
+                avcodec_flush_buffers(vp->dec);
+                dec_valid = 0;
+            }
+            if (seek_exact == 2) {
+                seek_mode = 2;
+                skip_until = seek_t;
+            } else if (seek_exact == 1) {
+                seek_mode = 1;
+                skip_until = seek_t - half_f;
+            } else {
+                seek_mode = 0;
+                skip_until = -1.0;
+            }
         }
 
         int r = av_read_frame(vp->fmt, pkt);
         if (r < 0) {
-            /* Flush decoder, then loop to loop_a if needed */
+            /* Flush remaining buffered frames from decoder */
             avcodec_send_packet(vp->dec, NULL);
             while (avcodec_receive_frame(vp->dec, fr) == 0) {
-                const AVFrame *use = fr;
-                if (vp->hw_pix_fmt != AV_PIX_FMT_NONE && fr->format == vp->hw_pix_fmt) {
-                    av_frame_unref(sw_fr);
-                    if (av_hwframe_transfer_data(sw_fr, fr, 0) == 0) {
-                        sw_fr->color_range = fr->color_range;
-                        sw_fr->colorspace = fr->colorspace;
-                        use = sw_fr;
-                    } else {
+                int64_t ts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
+                double pts = ts_val != AV_NOPTS_VALUE ? (double)ts_val * av_q2d(st->time_base) : dec_pts;
+                dec_pts = pts;
+                dec_valid = 1;
+                pthread_mutex_lock(&vp->lock);
+                int aborted = vp->quit || vp->seek_pending;
+                pthread_mutex_unlock(&vp->lock);
+                if (aborted) break;
+
+                if (seek_mode == 2) {
+                    if (pts < skip_until) {
+                        av_frame_unref(held_fr);
+                        av_frame_ref(held_fr, fr);
+                        held_pts = pts;
+                        has_held = 1;
                         continue;
                     }
-                }
-                int64_t ts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
-                double pts = ts_val != AV_NOPTS_VALUE ? (double)ts_val * av_q2d(st->time_base) : 0.0;
-                pthread_mutex_lock(&vp->lock);
-                if (!vp->quit && !vp->seek_pending && vp->q_count < OC_VQUEUE_CAP) {
-                    int tail = (vp->q_head + vp->q_count) % OC_VQUEUE_CAP;
-                    uint64_t ser = ++vp->next_serial;
-                    if (vplay_store_frame(&vp->q[tail], use, pts, &sws_fb, ser) == 0) {
-                        vp->q_count++;
-                        decoded_any = 1;
-                        pthread_cond_broadcast(&vp->cond_frame);
+                    if (has_held) {
+                        vplay_push_frame(vp, held_fr, sw_fr, held_pts, &sws_fb, &decoded_any);
+                        av_frame_unref(held_fr);
+                        has_held = 0;
                     }
+                    seek_mode = 0;
+                    skip_until = -1.0;
+                } else if (seek_mode == 1) {
+                    if (pts < skip_until) {
+                        av_frame_unref(held_fr);
+                        av_frame_ref(held_fr, fr);
+                        held_pts = pts;
+                        has_held = 1;
+                        continue;
+                    }
+                    av_frame_unref(held_fr);
+                    has_held = 0;
+                    seek_mode = 0;
+                    skip_until = -1.0;
                 }
-                pthread_mutex_unlock(&vp->lock);
+                vplay_push_frame(vp, fr, sw_fr, pts, &sws_fb, &decoded_any);
             }
-            /* Seamlessly wrap around to loop_a */
-            av_seek_frame(vp->fmt, -1, (int64_t)(loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
-            avcodec_flush_buffers(vp->dec);
-            skip_until = loop_a > 0.05 ? (loop_a - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0)) : -1.0;
+
+            /* If an exact seek overshot the last frame (e.g. dragging TrimB to 100%), emit the true final frame! */
+            if (has_held) {
+                vplay_push_frame(vp, held_fr, sw_fr, held_pts, &sws_fb, &decoded_any);
+                av_frame_unref(held_fr);
+                has_held = 0;
+            }
+            seek_mode = 0;
+            skip_until = -1.0;
+
             pthread_mutex_lock(&vp->lock);
-            if (!decoded_any) vp->eof = 1;
+            int cur_playing = vp->playing;
+            double cur_loop_a = vp->loop_a;
+            int pending = vp->seek_pending || vp->quit;
+            if (!pending && (!cur_playing || !decoded_any)) {
+                vp->eof = 1;
+                pthread_cond_broadcast(&vp->cond_frame);
+            }
             pthread_mutex_unlock(&vp->lock);
+
+            if (!pending && cur_playing && decoded_any) {
+                /* Seamlessly wrap around to loop_a only during active playback */
+                av_seek_frame(vp->fmt, -1, (int64_t)(cur_loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+                avcodec_flush_buffers(vp->dec);
+                dec_valid = 0;
+                if (cur_loop_a > 0.05) {
+                    seek_mode = 1;
+                    skip_until = cur_loop_a - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0);
+                }
+            }
             continue;
         }
 
@@ -1210,6 +1306,7 @@ static void *vplay_thread_main(void *arg) {
             avcodec_free_context(&vp->dec);
             if (vplay_open_decoder(vp, 0) == 0) {
                 av_seek_frame(vp->fmt, -1, (int64_t)(loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+                dec_valid = 0;
                 continue;
             }
         }
@@ -1217,55 +1314,66 @@ static void *vplay_thread_main(void *arg) {
 
         while (avcodec_receive_frame(vp->dec, fr) == 0) {
             int64_t ts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
-            double pts = ts_val != AV_NOPTS_VALUE ? (double)ts_val * av_q2d(st->time_base) : 0.0;
+            double pts = ts_val != AV_NOPTS_VALUE ? (double)ts_val * av_q2d(st->time_base) : dec_pts;
+            dec_pts = pts;
+            dec_valid = 1;
 
             /* Abort stale seek immediately if user dragged to a newer timestamp */
             pthread_mutex_lock(&vp->lock);
             int aborted = vp->quit || vp->seek_pending;
+            int cur_playing = vp->playing;
             double cur_loop_a = vp->loop_a;
             double cur_loop_b = vp->loop_b;
             pthread_mutex_unlock(&vp->lock);
             if (aborted) break;
 
-            if (skip_until >= 0.0 && pts < skip_until) {
-                continue;
+            if (seek_mode == 2) {
+                if (pts < skip_until) {
+                    av_frame_unref(held_fr);
+                    av_frame_ref(held_fr, fr);
+                    held_pts = pts;
+                    has_held = 1;
+                    continue;
+                }
+                if (has_held) {
+                    vplay_push_frame(vp, held_fr, sw_fr, held_pts, &sws_fb, &decoded_any);
+                    av_frame_unref(held_fr);
+                    has_held = 0;
+                }
+                seek_mode = 0;
+                skip_until = -1.0;
+            } else if (seek_mode == 1) {
+                if (pts < skip_until) {
+                    av_frame_unref(held_fr);
+                    av_frame_ref(held_fr, fr);
+                    held_pts = pts;
+                    has_held = 1;
+                    continue;
+                }
+                av_frame_unref(held_fr);
+                has_held = 0;
+                seek_mode = 0;
+                skip_until = -1.0;
             }
-            skip_until = -1.0;
 
-            if (cur_loop_b > cur_loop_a + 0.1 && pts > cur_loop_b + 0.05) {
+            if (cur_playing && cur_loop_b > cur_loop_a + 0.1 && pts > cur_loop_b + 0.05) {
                 av_seek_frame(vp->fmt, -1, (int64_t)(cur_loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
                 avcodec_flush_buffers(vp->dec);
-                skip_until = cur_loop_a > 0.05 ? (cur_loop_a - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0)) : -1.0;
+                dec_valid = 0;
+                if (cur_loop_a > 0.05) {
+                    seek_mode = 1;
+                    skip_until = cur_loop_a - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0);
+                }
                 break;
             }
 
-            const AVFrame *use = fr;
-            if (vp->hw_pix_fmt != AV_PIX_FMT_NONE && fr->format == vp->hw_pix_fmt) {
-                av_frame_unref(sw_fr);
-                if (av_hwframe_transfer_data(sw_fr, fr, 0) != 0) continue;
-                sw_fr->color_range = fr->color_range;
-                sw_fr->colorspace = fr->colorspace;
-                use = sw_fr;
-            }
-
-            pthread_mutex_lock(&vp->lock);
-            while (!vp->quit && !vp->seek_pending && vp->q_count >= OC_VQUEUE_CAP) {
-                pthread_cond_wait(&vp->cond_space, &vp->lock);
-            }
-            if (!vp->quit && !vp->seek_pending) {
-                int tail = (vp->q_head + vp->q_count) % OC_VQUEUE_CAP;
-                uint64_t ser = ++vp->next_serial;
-                if (vplay_store_frame(&vp->q[tail], use, pts, &sws_fb, ser) == 0) {
-                    vp->q_count++;
-                    decoded_any = 1;
-                    pthread_cond_broadcast(&vp->cond_frame);
-                }
-            }
-            pthread_mutex_unlock(&vp->lock);
+            vplay_push_frame(vp, fr, sw_fr, pts, &sws_fb, &decoded_any);
+            (void)is_playing;
         }
     }
 
     if (sws_fb) sws_freeContext(sws_fb);
+    av_frame_free(&held_fr);
     av_frame_free(&sw_fr);
     av_frame_free(&fr);
     av_packet_free(&pkt);
@@ -1279,6 +1387,7 @@ OcVPlay *oc_vplay_open(const char *path) {
     if (!vp) return NULL;
     vp->path = strdup(path);
     vp->hw_pix_fmt = AV_PIX_FMT_NONE;
+    vp->playing = 1;
     pthread_mutex_init(&vp->lock, NULL);
     pthread_cond_init(&vp->cond_space, NULL);
     pthread_cond_init(&vp->cond_frame, NULL);
@@ -1351,17 +1460,63 @@ void oc_vplay_set_loop(OcVPlay *vp, double loop_a, double loop_b) {
     pthread_mutex_unlock(&vp->lock);
 }
 
+void oc_vplay_set_playing(OcVPlay *vp, int playing) {
+    if (!vp) return;
+    pthread_mutex_lock(&vp->lock);
+    vp->playing = playing ? 1 : 0;
+    if (vp->playing && vp->eof) {
+        vp->eof = 0;
+        pthread_cond_signal(&vp->cond_space);
+    }
+    pthread_mutex_unlock(&vp->lock);
+}
+
 void oc_vplay_seek(OcVPlay *vp, double target_s, int exact) {
     if (!vp) return;
     pthread_mutex_lock(&vp->lock);
     vp->seek_target = target_s;
     vp->seek_exact = exact;
     vp->seek_pending = 1;
+    vp->seek_fresh = 1;
     vp->q_head = 0;
     vp->q_count = 0;
-    vp->cur.serial = 0; /* force next decoded frame to display immediately */
     pthread_cond_signal(&vp->cond_space);
     pthread_mutex_unlock(&vp->lock);
+}
+
+/* Instant 0ms +1 frame step from lookahead queue when available. Returns 1 and writes PTS on success. */
+int oc_vplay_step_forward(OcVPlay *vp, double *out_pts) {
+    if (!vp) return 0;
+    int ok = 0;
+    pthread_mutex_lock(&vp->lock);
+    if (!vp->seek_pending && !vp->seek_fresh && vp->q_count > 0) {
+        OcVFrame tmp = vp->cur;
+        vp->cur = vp->q[vp->q_head];
+        vp->q[vp->q_head] = tmp;
+        vp->q_head = (vp->q_head + 1) % OC_VQUEUE_CAP;
+        vp->q_count--;
+        if (out_pts) *out_pts = vp->cur.pts;
+        pthread_cond_signal(&vp->cond_space);
+        ok = 1;
+    }
+    pthread_mutex_unlock(&vp->lock);
+    return ok;
+}
+
+double oc_vplay_cur_pts(OcVPlay *vp) {
+    if (!vp) return -1.0;
+    pthread_mutex_lock(&vp->lock);
+    double p = (vp->cur.w > 0 && vp->cur.h > 0) ? vp->cur.pts : -1.0;
+    pthread_mutex_unlock(&vp->lock);
+    return p;
+}
+
+int oc_vplay_is_seeking(OcVPlay *vp) {
+    if (!vp) return 0;
+    pthread_mutex_lock(&vp->lock);
+    int s = (vp->seek_pending || vp->seek_fresh) ? 1 : 0;
+    pthread_mutex_unlock(&vp->lock);
+    return s;
 }
 
 /* Advance `vp->cur` to match `clock_s` (returns 1 if a new frame was popped). */
@@ -1369,14 +1524,15 @@ int oc_vplay_advance(OcVPlay *vp, double clock_s) {
     if (!vp) return 0;
     int updated = 0;
     pthread_mutex_lock(&vp->lock);
-    if (vp->cur.serial == 0 && vp->q_count > 0) {
+    if (vp->seek_fresh && !vp->seek_pending && vp->q_count > 0) {
         OcVFrame tmp = vp->cur;
         vp->cur = vp->q[vp->q_head];
         vp->q[vp->q_head] = tmp;
         vp->q_head = (vp->q_head + 1) % OC_VQUEUE_CAP;
         vp->q_count--;
+        vp->seek_fresh = 0;
         updated = 1;
-    } else {
+    } else if (vp->playing && !vp->seek_pending && !vp->seek_fresh) {
         while (vp->q_count > 0) {
             double next_pts = vp->q[vp->q_head].pts;
             /* Handle loop wrap-around cleanly (next_pts jumped back to loop_a while clock_s wrapped) */
