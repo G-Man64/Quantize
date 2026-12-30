@@ -420,7 +420,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool, String> {
 
     let mut screen_nr = shared.screen_nr.load(Ordering::Relaxed);
     let screen = shared.screen.lock().unwrap().clone();
-    let mut cap = capture::Capture::new(cfg.fps, cfg.height, !cfg.no_shader, &screen)?;
+    let mut cap = match capture::Capture::new(cfg.fps, cfg.height, !cfg.no_shader, &screen, &shared.beat, &shared.quit) {
+        Err(_) if shared.quit.load(Ordering::Relaxed) => return Ok(true),
+        r => r?,
+    };
     crate::stamp("capture ready");
 
     if cfg.probe == 1 {

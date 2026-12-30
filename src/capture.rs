@@ -7,6 +7,7 @@
 use crate::vk_convert::VkConverter;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -57,6 +58,9 @@ extern "C" {
         n_mods: usize,
         out_token: *mut c_char,
         out_token_cap: usize,
+        beat: *mut u32,
+        quit: *const bool,
+        given_up: *mut c_int,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut OcCaptureOpaque;
@@ -179,7 +183,8 @@ impl Capture {
         }
     }
 
-    pub fn new(fps: u32, max_height: u32, use_shader: bool, screen: &str) -> Result<Self, String> {
+    /// This can wait for the user to pick a screen. It counts `beat` up while it does, and ends when `quit` is set.
+    pub fn new(fps: u32, max_height: u32, use_shader: bool, screen: &str, beat: &AtomicU32, quit: &AtomicBool) -> Result<Self, String> {
         let screens = crate::screens::list();
         let chosen = screens
             .iter()
@@ -223,6 +228,7 @@ impl Capture {
         let raw = if is_wayland {
             let mods = if use_shader { VkConverter::query_modifiers() } else { vec![] };
             let mut settings = crate::settings::Settings::load();
+            let given_up = std::cell::Cell::new(0);
             let try_open = |tok: &str, m: &[u64], out_tok: &mut [i8; 256], err: &mut [i8; 512]| -> *mut OcCaptureOpaque {
                 let c_tok = CString::new(tok).unwrap_or_else(|_| CString::new("").unwrap());
                 unsafe {
@@ -233,26 +239,29 @@ impl Capture {
                         m.len(),
                         out_tok.as_mut_ptr(),
                         out_tok.len(),
+                        beat.as_ptr(),
+                        quit.as_ptr(),
+                        given_up.as_ptr(),
                         err.as_mut_ptr(),
                         err.len(),
                     )
                 }
             };
             let mut ptr = try_open(&settings.restore_token, &mods, &mut out_token, &mut err_buf);
-            if ptr.is_null() && !mods.is_empty() {
+            if ptr.is_null() && given_up.get() == 0 && !mods.is_empty() {
                 // If DMA-BUF negotiation/allocation failed, retry MemFd-only with the same restore_token first
                 out_token.fill(0);
                 err_buf.fill(0);
                 ptr = try_open(&settings.restore_token, &[], &mut out_token, &mut err_buf);
             }
-            if ptr.is_null() && !settings.restore_token.is_empty() {
+            if ptr.is_null() && given_up.get() == 0 && !settings.restore_token.is_empty() {
                 // Stale or revoked restore_token (e.g. monitor changed): clear and retry once cleanly
                 settings.restore_token.clear();
                 let _ = settings.save();
                 out_token.fill(0);
                 err_buf.fill(0);
                 ptr = try_open("", &mods, &mut out_token, &mut err_buf);
-                if ptr.is_null() && !mods.is_empty() {
+                if ptr.is_null() && given_up.get() == 0 && !mods.is_empty() {
                     out_token.fill(0);
                     err_buf.fill(0);
                     ptr = try_open("", &[], &mut out_token, &mut err_buf);
@@ -261,6 +270,8 @@ impl Capture {
             if !ptr.is_null() {
                 let new_tok = unsafe { CStr::from_ptr(out_token.as_ptr()).to_string_lossy().into_owned() };
                 if !new_tok.is_empty() && new_tok != settings.restore_token {
+                    // The user may have changed a setting while the picker was open
+                    settings = crate::settings::Settings::load();
                     settings.restore_token = new_tok;
                     let _ = settings.save();
                 }

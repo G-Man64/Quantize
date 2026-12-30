@@ -170,33 +170,39 @@ static int on_portal_response(sd_bus_message *m, void *userdata, sd_bus_error *r
     return 0;
 }
 
-static int portal_wait_request(sd_bus *bus, const char *req_path, PortalWait *w, int timeout_sec) {
-    sd_bus_slot *slot = NULL;
-    char rule[512];
-    snprintf(rule, sizeof(rule),
-             "type='signal',sender='org.freedesktop.portal.Desktop',"
-             "interface='org.freedesktop.portal.Request',member='Response',path='%s'",
-             req_path);
-    int r = sd_bus_add_match(bus, &slot, rule, on_portal_response, w);
-    if (r < 0) return r;
+/* A portal call must be shorter than the watchdog of the recorder (8 s). */
+#define PORTAL_CALL_US 5000000
+/* The time the user has to pick a screen. */
+#define PICK_SEC 60
 
+/* Wait for the answer to a request. The user can need a while to pick a screen, so `beat` tells the watchdog
+ * that this is not a hang, and `quit` ends the wait. */
+static int portal_wait(sd_bus *bus, PortalWait *w, int timeout_sec, uint32_t *beat, const bool *quit) {
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     while (!w->done) {
-        r = sd_bus_process(bus, NULL);
-        if (r < 0) break;
+        if (__atomic_load_n(quit, __ATOMIC_RELAXED)) return -ECANCELED;
+        __atomic_fetch_add(beat, 1, __ATOMIC_RELAXED);
+        int r = sd_bus_process(bus, NULL);
+        if (r < 0) return r;
         if (r > 0) continue;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        if ((now.tv_sec - start.tv_sec) >= timeout_sec) {
-            r = -ETIMEDOUT;
-            break;
-        }
-        r = sd_bus_wait(bus, 200000); /* 200 ms */
-        if (r < 0 && r != -EINTR) break;
+        if (now.tv_sec - start.tv_sec >= timeout_sec) return -ETIMEDOUT;
+        sd_bus_wait(bus, 100000);
     }
-    sd_bus_slot_unref(slot);
-    if (r < 0) return r;
-    return w->response == 0 ? 0 : -EACCES;
+    /* 1: the user cancelled. 2: it ended in another way, for example an old restore token. */
+    return w->response == 0 ? 0 : (w->response == 1 ? -ECANCELED : -EACCES);
+}
+
+/* Close a picker that nobody waits for any more. The backend can be busy with it, so do not wait for an answer. */
+static void portal_close(sd_bus *bus, const char *path, const char *iface) {
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_method_call(bus, &m, "org.freedesktop.portal.Desktop", path, iface, "Close") >= 0) {
+        sd_bus_message_set_expect_reply(m, 0);
+        sd_bus_send(bus, m, NULL);
+        sd_bus_flush(bus);
+        sd_bus_message_unref(m);
+    }
 }
 
 static void make_sender_id(sd_bus *bus, char *out, size_t n) {
@@ -214,7 +220,7 @@ static void make_sender_id(sd_bus *bus, char *out, size_t n) {
     out[i] = '\0';
 }
 
-static int portal_screencast_start(OcCapture *cap, const char *in_token, uint32_t *out_node_id, char *err_buf, size_t err_cap) {
+static int portal_screencast_start(OcCapture *cap, const char *in_token, uint32_t *out_node_id, uint32_t *beat, const bool *quit, char *err_buf, size_t err_cap) {
     static unsigned counter = 0;
     sd_bus *bus = NULL;
     sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -253,32 +259,15 @@ static int portal_screencast_start(OcCapture *cap, const char *in_token, uint32_
     sd_bus_message_append(msg, "{sv}", "session_handle_token", "s", ses_tok);
     sd_bus_message_close_container(msg);
 
-    r = sd_bus_call(bus, msg, 10000000, &err, &reply);
+    r = sd_bus_call(bus, msg, PORTAL_CALL_US, &err, &reply);
     sd_bus_message_unref(msg); msg = NULL;
     if (r < 0) {
         sd_bus_slot_unref(slot1);
         snprintf(err_buf, err_cap, "CreateSession failed: %s", err.message ? err.message : strerror(-r));
         goto fail;
     }
-    const char *actual_req = NULL;
-    sd_bus_message_read(reply, "o", &actual_req);
-    if (actual_req && strcmp(actual_req, req1) != 0) {
-        sd_bus_slot_unref(slot1); slot1 = NULL;
-        r = portal_wait_request(bus, actual_req, &w1, 15);
-    } else {
-        struct timespec s0, s1;
-        clock_gettime(CLOCK_MONOTONIC, &s0);
-        while (!w1.done) {
-            r = sd_bus_process(bus, NULL);
-            if (r < 0) break;
-            if (r > 0) continue;
-            clock_gettime(CLOCK_MONOTONIC, &s1);
-            if (s1.tv_sec - s0.tv_sec >= 15) { r = -ETIMEDOUT; break; }
-            sd_bus_wait(bus, 100000);
-        }
-        sd_bus_slot_unref(slot1); slot1 = NULL;
-        if (r >= 0) r = w1.response == 0 ? 0 : -EACCES;
-    }
+    r = portal_wait(bus, &w1, 15, beat, quit);
+    sd_bus_slot_unref(slot1);
     sd_bus_message_unref(reply); reply = NULL;
     if (r < 0 || !w1.session_handle[0]) {
         snprintf(err_buf, err_cap, "CreateSession response error (%d)", r);
@@ -314,27 +303,17 @@ static int portal_screencast_start(OcCapture *cap, const char *in_token, uint32_
     }
     sd_bus_message_close_container(msg);
 
-    r = sd_bus_call(bus, msg, 10000000, &err, &reply);
+    r = sd_bus_call(bus, msg, PORTAL_CALL_US, &err, &reply);
     sd_bus_message_unref(msg); msg = NULL;
     if (r < 0) {
         sd_bus_slot_unref(slot2);
         snprintf(err_buf, err_cap, "SelectSources failed: %s", err.message ? err.message : strerror(-r));
         goto fail;
     }
-    {
-        struct timespec s0, s1;
-        clock_gettime(CLOCK_MONOTONIC, &s0);
-        while (!w2.done) {
-            r = sd_bus_process(bus, NULL);
-            if (r < 0) break;
-            if (r > 0) continue;
-            clock_gettime(CLOCK_MONOTONIC, &s1);
-            if (s1.tv_sec - s0.tv_sec >= 15) { r = -ETIMEDOUT; break; }
-            sd_bus_wait(bus, 100000);
-        }
-        sd_bus_slot_unref(slot2);
-        if (r >= 0) r = w2.response == 0 ? 0 : -EACCES;
-    }
+    /* Hyprland shows its picker here, KDE and GNOME show it in Start */
+    r = portal_wait(bus, &w2, PICK_SEC, beat, quit);
+    sd_bus_slot_unref(slot2);
+    if (r == -ECANCELED || r == -ETIMEDOUT) portal_close(bus, req2, "org.freedesktop.portal.Request");
     sd_bus_message_unref(reply); reply = NULL;
     if (r < 0) {
         snprintf(err_buf, err_cap, "SelectSources rejected (%d)", r);
@@ -362,28 +341,16 @@ static int portal_screencast_start(OcCapture *cap, const char *in_token, uint32_
     sd_bus_message_append(msg, "{sv}", "handle_token", "s", tok3);
     sd_bus_message_close_container(msg);
 
-    r = sd_bus_call(bus, msg, 10000000, &err, &reply);
+    r = sd_bus_call(bus, msg, PORTAL_CALL_US, &err, &reply);
     sd_bus_message_unref(msg); msg = NULL;
     if (r < 0) {
         sd_bus_slot_unref(slot3);
         snprintf(err_buf, err_cap, "Start failed: %s", err.message ? err.message : strerror(-r));
         goto fail;
     }
-    {
-        struct timespec s0, s1;
-        clock_gettime(CLOCK_MONOTONIC, &s0);
-        /* Give the user up to 60s if a portal picker dialog appears */
-        while (!w3.done) {
-            r = sd_bus_process(bus, NULL);
-            if (r < 0) break;
-            if (r > 0) continue;
-            clock_gettime(CLOCK_MONOTONIC, &s1);
-            if (s1.tv_sec - s0.tv_sec >= 60) { r = -ETIMEDOUT; break; }
-            sd_bus_wait(bus, 100000);
-        }
-        sd_bus_slot_unref(slot3);
-        if (r >= 0) r = w3.response == 0 ? 0 : -EACCES;
-    }
+    r = portal_wait(bus, &w3, PICK_SEC, beat, quit);
+    sd_bus_slot_unref(slot3);
+    if (r == -ECANCELED || r == -ETIMEDOUT) portal_close(bus, req3, "org.freedesktop.portal.Request");
     sd_bus_message_unref(reply); reply = NULL;
     if (r < 0 || w3.node_id == 0) {
         snprintf(err_buf, err_cap, "ScreenCast Start cancelled or no stream (%d)", r);
@@ -405,7 +372,7 @@ static int portal_screencast_start(OcCapture *cap, const char *in_token, uint32_
     sd_bus_message_open_container(msg, 'a', "{sv}");
     sd_bus_message_close_container(msg);
 
-    r = sd_bus_call(bus, msg, 10000000, &err, &reply);
+    r = sd_bus_call(bus, msg, PORTAL_CALL_US, &err, &reply);
     sd_bus_message_unref(msg); msg = NULL;
     if (r < 0) {
         snprintf(err_buf, err_cap, "OpenPipeWireRemote failed: %s", err.message ? err.message : strerror(-r));
@@ -712,6 +679,9 @@ OcCapture *oc_cap_open_wayland(
     size_t n_mods,
     char *out_token,
     size_t out_token_cap,
+    uint32_t *beat,
+    const bool *quit,
+    int *given_up, /* 1: the user cancelled, nobody answered, or `quit`. Do not ask again at once. */
     char *err_buf,
     size_t err_cap
 ) {
@@ -729,7 +699,9 @@ OcCapture *oc_cap_open_wayland(
     pthread_cond_init(&cap->cond, NULL);
 
     uint32_t node_id = 0;
-    if (portal_screencast_start(cap, restore_token, &node_id, err_buf, err_cap) < 0) {
+    int r = portal_screencast_start(cap, restore_token, &node_id, beat, quit, err_buf, err_cap);
+    if (r < 0) {
+        *given_up = r == -ECANCELED || r == -ETIMEDOUT;
         if (cap->bus) sd_bus_unref(cap->bus);
         free(cap);
         return NULL;
