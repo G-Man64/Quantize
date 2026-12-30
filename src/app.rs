@@ -245,6 +245,58 @@ fn install_desktop_files(
     changed
 }
 
+/// Is this an update that AppImageLauncher took from the updater of versions up to 0.4.4? It renamed
+/// `Quantize.AppImage-update` to `Quantize_<md5>.AppImage-update`, so the updater never found it again.
+fn is_lost_update(exe: &std::path::Path, file: &std::path::Path) -> bool {
+    let (Some(stem), Some(ext)) = (exe.file_stem(), exe.extension()) else { return false };
+    let (stem, ext) = (stem.to_string_lossy(), ext.to_string_lossy());
+    file.parent() == exe.parent()
+        && file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(&*stem)?.strip_prefix('_')?.strip_suffix("-update")?.strip_suffix(&*ext)?.strip_suffix('.'))
+            .is_some_and(|md5| md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Remove the extra menu entries AppImageLauncher made for this AppImage and for lost updates, with
+/// their icons and the lost files. It skips versions from 0.4.5 on but keeps what it made before.
+/// Entries of other Quantize copies stay.
+fn remove_duplicate_entries(data_home: &std::path::Path, exe: &std::path::Path) -> bool {
+    let list = |dir: &std::path::Path| {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>()
+    };
+    let mut changed = false;
+    for entry in list(&data_home.join("applications")) {
+        let Some(id) = entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("appimagekit_")?.strip_suffix(".desktop")?.split('-').next())
+            .filter(|id| id.len() == 32)
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&entry) else { continue };
+        let Some(target) = text.lines().find_map(|l| l.strip_prefix("TryExec=")).map(std::path::Path::new) else {
+            continue;
+        };
+        if (target != exe && !is_lost_update(exe, target)) || std::fs::remove_file(&entry).is_err() {
+            continue;
+        }
+        changed = true;
+        for size in list(&data_home.join("icons").join("hicolor")) {
+            for ext in ["png", "svg"] {
+                let _ = std::fs::remove_file(size.join("apps").join(format!("appimagekit_{id}_quantize.{ext}")));
+            }
+        }
+    }
+    if let Some(dir) = exe.parent() {
+        for file in list(dir).iter().filter(|f| is_lost_update(exe, f)) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+    changed
+}
+
 /// Automatically install/update XDG icons & `.desktop` launcher for AppImage / standalone installs
 /// so KDE Plasma (Wayland/X11) and other Linux desktops immediately show the Quantize icon.
 pub fn ensure_desktop_integration() {
@@ -270,7 +322,8 @@ pub fn ensure_desktop_integration() {
     let data_home = xdg_dir("XDG_DATA_HOME", ".local/share");
     let config_home = xdg_dir("XDG_CONFIG_HOME", ".config");
     let cache_home = xdg_dir("XDG_CACHE_HOME", ".cache");
-    if install_desktop_files(&data_home, &config_home, &exe) {
+    let removed = remove_duplicate_entries(&data_home, &exe);
+    if install_desktop_files(&data_home, &config_home, &exe) || removed {
         std::thread::spawn(move || {
             let _ = std::fs::remove_file(cache_home.join("icon-cache.kcache"));
             let hicolor = data_home.join("icons").join("hicolor");
@@ -1136,6 +1189,49 @@ mod tests {
         let auto_txt = std::fs::read_to_string(&autostart).unwrap();
         assert!(auto_txt.contains("Exec=\"/home/tester/Applications/Quantize-x86_64.AppImage\""));
         assert!(auto_txt.contains("X-KDE-autostart-phase=2"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_menu_entries_are_removed() {
+        let root = std::env::temp_dir().join(format!("quantize-duplicates-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, dir) = (root.join("share"), root.join("Applications"));
+        let (apps, icons) = (data.join("applications"), data.join("icons/hicolor/256x256/apps"));
+        for d in [&apps, &icons, &dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|x| x.repeat(32));
+        let exe = dir.join("Quantize-0.3.1-x86_64.AppImage");
+        let lost = dir.join(format!("Quantize-0.3.1-x86_64_{b}.AppImage-update"));
+        // Another copy the user integrated, another app, and an update being downloaded
+        let copy = dir.join(format!("Quantize-0.4.0-x86_64_{c}.AppImage"));
+        let other = dir.join("Other.AppImage");
+        let update = dir.join("Quantize-0.3.1-x86_64.AppImage-update");
+        for f in [&exe, &lost, &copy, &other, &update] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let entry = |id: &str| apps.join(format!("appimagekit_{id}-Quantize.desktop"));
+        let icon = |id: &str| icons.join(format!("appimagekit_{id}_quantize.png"));
+        for (id, target) in [(&a, &exe), (&b, &lost), (&c, &copy), (&d, &other)] {
+            let t = target.display();
+            std::fs::write(entry(id), format!("[Desktop Entry]\nName=Quantize (1)\nExec={t} --ui\nTryExec={t}\n")).unwrap();
+            std::fs::write(icon(id), "x").unwrap();
+        }
+        std::fs::write(apps.join("quantize.desktop"), app_desktop_content(&exe)).unwrap();
+
+        assert!(remove_duplicate_entries(&data, &exe));
+        for id in [&a, &b] {
+            assert!(!entry(id).exists() && !icon(id).exists());
+        }
+        for id in [&c, &d] {
+            assert!(entry(id).exists() && icon(id).exists());
+        }
+        assert!(!lost.exists());
+        assert!(exe.exists() && copy.exists() && other.exists() && update.exists());
+        assert!(apps.join("quantize.desktop").exists());
+        assert!(!remove_duplicate_entries(&data, &exe));
 
         let _ = std::fs::remove_dir_all(&root);
     }
