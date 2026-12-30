@@ -34,7 +34,7 @@ optdepends=(
   'xclip: Copy clips to X11 clipboard'
   'kdialog: Native KDE folder chooser in Settings'
   'dolphin: Reveal clips in file manager'
-  'libx264: Software H.264 fallback when no hardware encoder is available'
+  'libx264: Best-quality Copy for Discord, and H.264 capture when no hardware encoder is available'
 )
 options=('!lto')
 

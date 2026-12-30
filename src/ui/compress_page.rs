@@ -187,6 +187,7 @@ impl UiState {
                                 JobStatus::Running { frac: frac.clamp(0.0, 1.0), speed_x, eta_s },
                             ));
                         }
+                        !cancel.load(std::sync::atomic::Ordering::Relaxed)
                     },
                 );
                 match res {
@@ -198,7 +199,8 @@ impl UiState {
                         ));
                     }
                     Err(e) => {
-                        let _ = tx.send(WorkerMsg::BatchJobUpdate(idx, JobStatus::Failed(e)));
+                        let status = if e == share::STOPPED { JobStatus::Cancelled } else { JobStatus::Failed(e) };
+                        let _ = tx.send(WorkerMsg::BatchJobUpdate(idx, status));
                     }
                 }
             }

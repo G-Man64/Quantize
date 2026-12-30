@@ -410,7 +410,7 @@ impl UiState {
     fn sec_discord(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
         let s = &self.settings;
         let rows = vec![
-            row("Size limit", "Target size for Discord sharing", Ctl::Choices(
+            row("Size limit", "Target size. Lowers resolution before frame rate", Ctl::Choices(
                 choices(&share::LIMITS, s.discord_mb, Action::SetDiscordMb),
                 Some((Field::DiscordMb, other(&share::LIMITS, s.discord_mb, " MB"), "5–500 MB")))),
             row("Rich Presence", "Show active game on Discord", Ctl::Toggle(s.discord, Action::ToggleDiscord)),
