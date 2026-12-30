@@ -33,7 +33,6 @@ typedef struct {
     /* Tray state */
     int state;        /* 0=starting, 2=recording, 3=error, 4=paused, 5=waiting for a game */
     int filming;
-    int flash;
     int autostart;
     char tooltip[256];
     char status_label[128];
@@ -62,22 +61,20 @@ static float clamp01(float v) {
 }
 
 /* Draw the white clapperboard outline on a transparent background into ARGB32, showing the state:
- * mode: 0=on (plain white), 1=off (dimmed), 2=paused (dimmed + amber dot), 3=recording/saved (white + red dot)
+ * mode: 0=idle (no dot), 1=capturing, replay or recording (red dot), 2=paused (yellow dot)
  */
 static void render_tray_icon(uint8_t *out, int mode) {
     const float cx = 26.0f, cy = 26.0f, r_dot = 5.0f, r_gap = 7.0f;
-    const bool dim = mode == 1 || mode == 2;
-    const bool dot = mode == 2 || mode == 3;
-    const uint8_t dot_r = mode == 3 ? 255 : 245;
-    const uint8_t dot_g = mode == 3 ? 82 : 185;
-    const uint8_t dot_b = mode == 3 ? 74 : 66;
+    const uint8_t dot_r = 255;
+    const uint8_t dot_g = mode == 1 ? 82 : 204;
+    const uint8_t dot_b = mode == 1 ? 74 : 51;
     for (int y = 0; y < 32; y++) {
         for (int x = 0; x < 32; x++) {
             size_t i = (size_t)y * 32 + (size_t)x;
-            float a = (float)QUANTIZE_TRAY_ALPHA[i] * (dim ? 0.5f : 1.0f);
+            float a = (float)QUANTIZE_TRAY_ALPHA[i];
             uint8_t r = 255, g = 255, b = 255;
 
-            if (dot) {
+            if (mode != 0) {
                 /* A clear gap, not a dark ring, separates the dot from the outline on any panel colour */
                 float dx = (float)x + 0.5f - cx;
                 float dy = (float)y + 0.5f - cy;
@@ -506,26 +503,25 @@ OcKdeDbus *oc_kde_start(OcTrayCmdCb on_cmd, OcShortcutCb on_shortcut, void *user
     snprintf(k->status_label, sizeof(k->status_label), "Starting");
     snprintf(k->save_label, sizeof(k->save_label), "Save clip");
     snprintf(k->rec_label, sizeof(k->rec_label), "Start recording");
-    render_tray_icon(k->icon_argb, 1);
+    render_tray_icon(k->icon_argb, 0);
     pthread_create(&k->thread, NULL, kde_dbus_thread, k);
     return k;
 }
 
 void oc_kde_update_tray(
-    OcKdeDbus *k, int state, int filming, int flash, int autostart,
+    OcKdeDbus *k, int state, int filming, int autostart,
     const char *tooltip, const char *status_label, const char *save_label, const char *rec_label
 ) {
     if (!k) return;
     pthread_mutex_lock(&k->lock);
     k->state = state;
     k->filming = filming;
-    k->flash = flash;
     k->autostart = autostart;
     if (tooltip) snprintf(k->tooltip, sizeof(k->tooltip), "%s", tooltip);
     if (status_label) snprintf(k->status_label, sizeof(k->status_label), "%s", status_label);
     if (save_label) snprintf(k->save_label, sizeof(k->save_label), "%s", save_label);
     if (rec_label) snprintf(k->rec_label, sizeof(k->rec_label), "%s", rec_label);
-    int mode = flash || filming ? 3 : (state == 4 ? 2 : (state == 2 ? 0 : 1));
+    int mode = filming || state == 2 ? 1 : (state == 4 ? 2 : 0);
     render_tray_icon(k->icon_argb, mode);
     k->dirty = 1;
     pthread_mutex_unlock(&k->lock);

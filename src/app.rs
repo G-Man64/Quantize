@@ -70,7 +70,6 @@ extern "C" {
         k: *mut OcKdeDbusOpaque,
         state: c_int,
         filming: c_int,
-        flash: c_int,
         autostart: c_int,
         tooltip: *const c_char,
         status_label: *const c_char,
@@ -482,7 +481,6 @@ struct Daemon {
     paused: bool,
     /// The recorder runs without a game until the user has picked a screen, so the picker does not open over a game.
     picking: bool,
-    flash_until: Option<Instant>,
     film_asked: bool,
     later: bool,
     guard: recorder::Guard,
@@ -666,7 +664,6 @@ impl Daemon {
     fn update_tray(&self) {
         let state = self.state_code() as c_int;
         let filming = self.filming();
-        let flash = self.flash_until.map_or(false, |t| Instant::now() < t);
         let status_label = match state {
             2 if filming => format!("Recording · {}", crate::ui::clock((self.shared.film_ms.load(Ordering::Relaxed) / 1000) as f64)),
             2 => format!("Replay on · {}", self.settings.keys_text()),
@@ -692,7 +689,6 @@ impl Daemon {
                 self.kde,
                 state,
                 filming as c_int,
-                flash as c_int,
                 autostart_is_on() as c_int,
                 c_tip.as_ptr(),
                 c_st.as_ptr(),
@@ -878,7 +874,6 @@ pub fn run(again: bool, paused: bool) {
         thread: None,
         paused,
         picking: false,
-        flash_until: None,
         film_asked: false,
         later: false,
         guard: recorder::Guard::default(),
@@ -940,7 +935,6 @@ pub fn run(again: bool, paused: bool) {
                 DaemonEvent::Saved(path) => {
                     if let Some(p) = path {
                         d.save_seq = d.save_seq.wrapping_add(1);
-                        d.flash_until = Some(Instant::now() + Duration::from_secs(2));
                         popup("saved", Some(&p.to_string_lossy()), &d.settings.screen);
                         if d.settings.limit_gb > 0 {
                             if let Ok(exe) = exe() {
@@ -1034,14 +1028,6 @@ pub fn run(again: bool, paused: bool) {
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-
-        // Clear flash icon after 2 s
-        if let Some(t) = d.flash_until {
-            if Instant::now() >= t {
-                d.flash_until = None;
-                d.update_tray();
-            }
         }
 
         // 2-second watchdog, child reaping, game watcher, Discord RPC, and daily update check
