@@ -19,6 +19,7 @@ pub fn run() {
         2 if film > 0 => format!("Recording ({})", crate::ui::clock((film / 1000) as f64)),
         2 => format!("Replay on ({})", s.keys_text()),
         app::PAUSED => "Paused".into(),
+        app::WAITING => "Waiting for a game".into(),
         3 => "No signal".into(),
         0 => "Recorder stopped".into(),
         _ => "Starting".into(),

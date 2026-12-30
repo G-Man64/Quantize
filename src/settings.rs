@@ -244,6 +244,8 @@ pub struct Settings {
     pub screen: String,
     /// Keep the replay in a temporary file, not in RAM.
     pub disk: bool,
+    /// The replay runs only while a game is open. Off: it always runs.
+    pub on_game: bool,
     /// Loudness of the microphone in new clips, 0 to 200 percent.
     pub mic_volume: u32,
     /// Show a popup in the screen corner after a save.
@@ -317,6 +319,7 @@ impl Default for Settings {
             mic_device: String::new(),
             screen: String::new(),
             disk: false,
+            on_game: false,
             mic_volume: 100,
             popup: true,
             corner: 0,
@@ -484,6 +487,7 @@ impl Settings {
                 ("mic_device", _) => s.mic_device = v.into(),
                 ("screen", _) => s.screen = v.into(),
                 ("disk", _) => s.disk = flag,
+                ("on_game", _) => s.on_game = flag,
                 ("corner", Some(n)) => s.corner = n.min(3),
                 ("date", Some(n)) => s.date = n.min(3),
                 ("folders", _) => s.folders = flag,
@@ -539,7 +543,7 @@ impl Settings {
             None => String::new(),
         };
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -573,6 +577,7 @@ impl Settings {
             self.sound_device,
             self.mic_device,
             self.disk as u32,
+            self.on_game as u32,
             self.corner,
             self.date,
             self.folders as u32,
@@ -634,6 +639,8 @@ impl Settings {
         (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
         (a.cut_folder, a.compressed_folder, a.custom_preset) = (new.cut_folder.clone(), new.compressed_folder.clone(), new.custom_preset);
         a.restore_token = new.restore_token.clone();
+        // This decides when the recorder runs, not how. See `Daemon::sync_recorder`.
+        a.on_game = new.on_game;
         (a.ui_scale, a.sidebar, a.sidebar_wide) = (new.ui_scale, new.sidebar, new.sidebar_wide);
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
@@ -724,7 +731,7 @@ mod tests {
             &|s| s.disk = !s.disk,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 23] = [
+        let no: [&dyn Fn(&mut Settings); 24] = [
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,
             &|s| s.hotkey_vk = 0x70,
@@ -747,6 +754,7 @@ mod tests {
             &|s| s.sidebar_wide = !s.sidebar_wide,
             &|s| s.log = !s.log,
             &|s| s.told = "9.9.9".into(),
+            &|s| s.on_game = !s.on_game,
             &|s| s.games.push(("x.exe".into(), "X".into())),
         ];
         for (i, c) in yes.iter().enumerate() {
@@ -870,6 +878,8 @@ mod tests {
         s.track_devices[2] = "sink:streamdeck_media".into();
         s.track_devices[3] = "mic:easyeffects_source".into();
         (s.sidebar, s.sidebar_wide) = (false, false);
+        assert!(!s.on_game);
+        s.on_game = true;
 
         // Changing audio_tracks or track_devices triggers recorder restart
         let base = Settings::default();
@@ -883,6 +893,7 @@ mod tests {
         let loaded = Settings::load_from(&p);
         assert_eq!(loaded.audio_tracks, 4);
         assert!(!loaded.sidebar && !loaded.sidebar_wide);
+        assert!(loaded.on_game);
         assert_eq!(loaded.track_devices[0], "sink:streamdeck_games");
         assert_eq!(loaded.track_devices[1], "sink:streamdeck_voip");
         assert_eq!(loaded.track_devices[2], "sink:streamdeck_media");

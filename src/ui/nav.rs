@@ -212,6 +212,8 @@ impl UiState {
             format!("Replay · {}s", self.filled_ms / 1000)
         } else if paused {
             "Paused".into()
+        } else if self.daemon_state == WAITING {
+            "Waiting for game".into()
         } else if self.daemon_state == 3 {
             "No signal".into()
         } else {

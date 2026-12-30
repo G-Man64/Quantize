@@ -423,7 +423,19 @@ impl UiState {
     }
 
     fn sec_games(&mut self, c: &mut Canvas, x: f32, y: &mut f32, w: f32) {
-        let mut rows = vec![row("Custom games", "Launch a game, then pick it here", Ctl::Buttons(vec![
+        let game = self.stats_text.lines().find_map(|l| l.strip_prefix("game="));
+        let (game, col) = match game.filter(|_| self.daemon_state != 0) {
+            None => ("—".to_string(), SUB),
+            Some("") => ("No game".into(), SUB),
+            Some(g) => (g.into(), GREEN),
+        };
+        let rows = vec![
+            row("Only while a game is open", format!("Stops {} s after you close the game", app::GAME_GRACE.as_secs()), Ctl::Toggle(self.settings.on_game, Action::ToggleOnGame)),
+            row("Detected now", "", Ctl::Value(game, col)),
+        ];
+        self.group(c, x, y, w, "Instant replay", rows);
+
+        let mut rows = vec![row("Custom games", "Not detected? Launch it, then pick it here", Ctl::Buttons(vec![
             (if self.add_game_open { "Close" } else { "Add game" }.into(), Some(if self.add_game_open { icons::X } else { icons::PLUS }), Action::ToggleAddGameMenu, false)]))];
         rows.extend(self.settings.games.iter().enumerate().map(|(i, (exe, name))| {
             row(name.clone(), exe.clone(), Ctl::Buttons(vec![("Remove".into(), Some(icons::TRASH), Action::RemoveGame(i), false)]))

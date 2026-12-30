@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use crate::app::{self, autostart_is_on, set_autostart, PAUSED};
+use crate::app::{self, autostart_is_on, set_autostart, PAUSED, WAITING};
 use crate::cut::{self, Sound};
 use crate::gfx::*;
 use crate::media::{self, Clip, Player};
@@ -221,6 +221,7 @@ enum Action {
     SetTrackDev(usize, String),
     MicVolSlider,
     ToggleDisk,
+    ToggleOnGame,
     ToggleNameToken(usize),
     SetDate(u32),
     ToggleFolders,
@@ -1089,7 +1090,7 @@ impl UiState {
         }
         self.ipc_busy = true;
         self.last_ipc = Instant::now();
-        let want_stats = self.page == Page::Values;
+        let want_stats = self.page == Page::Values || (self.page == Page::Settings && self.section == Section::Games);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let (st, filled, sz, film, _, _, save_seq) = app::ipc_status();
@@ -1477,8 +1478,11 @@ impl UiState {
                 if self.daemon_state == 0 {
                     self.start_daemon_bg();
                 } else {
+                    // The recorder tells it when there is nothing to save, see `Daemon::trigger_save`.
+                    if self.daemon_state != WAITING {
+                        self.notify("Saving clip...", false);
+                    }
                     self.send_daemon_cmd("SAVE");
-                    self.notify("Saving clip...", false);
                 }
             }
             Action::ToggleRecord => {
@@ -1735,6 +1739,7 @@ impl UiState {
                 }
             }
             Action::SetDate(d) => { self.settings.date = d; self.save_settings(); }
+            Action::ToggleOnGame => { self.settings.on_game = !self.settings.on_game; self.save_settings(); }
             Action::ToggleFolders => { self.settings.folders = !self.settings.folders; self.save_settings(); }
             Action::SetLimitGb(gb) => { self.settings.limit_gb = gb; self.save_settings(); }
             Action::SetDiscordMb(mb) => { self.settings.discord_mb = mb; self.save_settings(); }
@@ -3822,7 +3827,7 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
     st.settings.folder = clips_dir.to_path_buf();
     st.daemon_state = 2;
     st.filled_ms = 30_000;
-    st.stats_text = "screen=DP-1\nsource=3440x1440@240\nvideo=2580x1080@60\nencoder=NVIDIA NVENC H.264\nconversion=PipeWire DMA-BUF -> Vulkan Compute\nlimit=16400000\nms=45000\nframes=2700\nlate=0\nimages=1200\nencoded=1201\nbytes=42000000\nring=28000000\nram=28000000\ndisk=0\nlost=0\nsound=620000\ntracks=3\ndev0=Same as system\ndev1=None\nopens=1\njumps=0\nsaved_ms=48\nsaved_bytes=14000000\n".into();
+    st.stats_text = "game=Counter-Strike 2\nscreen=DP-1\nsource=3440x1440@240\nvideo=2580x1080@60\nencoder=NVIDIA NVENC H.264\nconversion=PipeWire DMA-BUF -> Vulkan Compute\nlimit=16400000\nms=45000\nframes=2700\nlate=0\nimages=1200\nencoded=1201\nbytes=42000000\nring=28000000\nram=28000000\ndisk=0\nlost=0\nsound=620000\ntracks=3\ndev0=Same as system\ndev1=None\nopens=1\njumps=0\nsaved_ms=48\nsaved_bytes=14000000\n".into();
     st.rescan();
 
     // Synchronously generate thumbnails for up to 6 clips
@@ -3879,6 +3884,17 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
         st.draw(&mut canvas);
         let _ = canvas.save_png(&out_dir.join(format!("settings-{}.png", format!("{sec:?}").to_lowercase())));
     }
+    // 4a. The replay waits for a game
+    st.section = Section::Games;
+    st.settings.on_game = true;
+    st.daemon_state = WAITING;
+    let playing = std::mem::replace(&mut st.stats_text, "game=\n".into());
+    st.draw(&mut canvas);
+    let _ = canvas.save_png(&out_dir.join("settings-games-waiting.png"));
+    st.stats_text = playing;
+    st.daemon_state = 2;
+    st.settings.on_game = false;
+
     st.section = Section::Video;
     st.settings.sidebar = !st.settings.sidebar;
     st.draw(&mut canvas);

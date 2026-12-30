@@ -40,6 +40,12 @@ fn spawn_reaped(cmd: &mut Command) {
 }
 
 pub const PAUSED: isize = 4;
+/// The replay is off until a game opens.
+pub const WAITING: isize = 5;
+
+/// The replay runs this long after the last game closed. A clip of the end is still possible, and a game that
+/// starts again, or that its launcher starts, does not lose the replay.
+pub const GAME_GRACE: Duration = Duration::from_secs(30);
 
 pub const CMD_SAVE: usize = 1;
 pub const CMD_FOLDER: usize = 2;
@@ -133,7 +139,7 @@ pub fn ipc_send(cmd: &str) -> std::io::Result<String> {
 }
 
 /// Query daemon status: `(state, filled_ms, size_kb, film_ms, keys_bad, record_bad, save_seq)`
-/// `state`: 0 = not running, 1 = starting, 2 = recording, 3 = error, 4 = paused.
+/// `state`: 0 = not running, 1 = starting, 2 = recording, 3 = error, 4 = paused, 5 = waiting for a game.
 pub fn ipc_status() -> (isize, u32, u32, u32, u32, bool, u32) {
     let Ok(r) = ipc_send("STATUS") else { return (0, 0, 0, 0, 0, false, 0) };
     let parts: Vec<&str> = r.split('|').collect();
@@ -474,6 +480,8 @@ struct Daemon {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     paused: bool,
+    /// The recorder runs without a game until the user has picked a screen, so the picker does not open over a game.
+    picking: bool,
     flash_until: Option<Instant>,
     film_asked: bool,
     later: bool,
@@ -531,24 +539,31 @@ impl Daemon {
     fn state_code(&self) -> isize {
         if self.paused {
             PAUSED
+        } else if self.thread.is_none() {
+            WAITING
         } else {
             self.shared.state.load(Ordering::Relaxed) as isize + 1
         }
     }
 
-    fn start_recorder(&mut self) {
-        self.shared = Shared::new();
-        *self.shared.name.lock().unwrap() = self.naming();
-        *self.shared.screen.lock().unwrap() = self.settings.screen.clone();
-        self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
+    fn new_shared(&self) -> Arc<Shared> {
+        let shared = Shared::new();
+        *shared.name.lock().unwrap() = self.naming();
+        *shared.screen.lock().unwrap() = self.settings.screen.clone();
+        shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
         let tx1 = self.tx.clone();
-        *self.shared.on_saved.lock().unwrap() = Some(Box::new(move |p| {
+        *shared.on_saved.lock().unwrap() = Some(Box::new(move |p| {
             let _ = tx1.send(DaemonEvent::Saved(p));
         }));
         let tx2 = self.tx.clone();
-        *self.shared.on_film.lock().unwrap() = Some(Box::new(move |w| {
+        *shared.on_film.lock().unwrap() = Some(Box::new(move |w| {
             let _ = tx2.send(DaemonEvent::Film(w));
         }));
+        shared
+    }
+
+    fn start_recorder(&mut self) {
+        self.shared = self.new_shared();
         let cfg = self.config();
         let sh = self.shared.clone();
         self.thread = Some(std::thread::spawn(move || recorder::run(cfg, sh)));
@@ -560,6 +575,45 @@ impl Daemon {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+
+    fn restart_recorder(&mut self) {
+        self.stop_recorder();
+        self.start_recorder();
+    }
+
+    /// Must the recorder run now?
+    fn wanted(&self) -> bool {
+        !self.paused && (!self.settings.on_game || self.picking || self.filming() || self.watch.open(GAME_GRACE))
+    }
+
+    /// Start or stop the recorder when the games, the settings or the pause need it. True after a start.
+    fn sync_recorder(&mut self) -> bool {
+        let tried = self.shared.state.load(Ordering::Relaxed) == STATE_RECORDING || self.shared.fails.load(Ordering::Relaxed) > 0;
+        self.picking &= !(self.thread.is_some() && tried);
+        let want = self.wanted();
+        if want == self.thread.is_some() {
+            return false;
+        }
+        if want {
+            self.start_recorder();
+            self.watch.forget_past();
+        } else {
+            self.stop_recorder();
+            self.shared = self.new_shared();
+            self.later = false;
+        }
+        if self.settings.on_game && !self.paused {
+            crate::log::note(if want { "The replay starts" } else { "The replay stops, no game is open" });
+        }
+        self.update_tray();
+        want
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.sync_recorder();
+        self.update_tray();
     }
 
     fn bind_shortcuts(&mut self) {
@@ -617,6 +671,7 @@ impl Daemon {
             2 if filming => format!("Recording · {}", crate::ui::clock((self.shared.film_ms.load(Ordering::Relaxed) / 1000) as f64)),
             2 => format!("Replay on · {}", self.settings.keys_text()),
             4 => "Replay paused".into(),
+            5 => "Waiting for a game".into(),
             3 => "No signal · Retrying".into(),
             _ => "Starting...".into(),
         };
@@ -648,6 +703,10 @@ impl Daemon {
     }
 
     fn trigger_save(&mut self, seconds: u32) {
+        if self.state_code() == WAITING {
+            popup("nogame", None, &self.settings.screen);
+            return;
+        }
         if self.paused || self.shared.state.load(Ordering::Relaxed) != STATE_RECORDING {
             return;
         }
@@ -663,6 +722,9 @@ impl Daemon {
         }
         let now = self.shared.film.load(Ordering::Relaxed);
         if !now {
+            if self.thread.is_none() {
+                self.start_recorder();
+            }
             self.film_asked = true;
             *self.shared.film_game.lock().unwrap() = self.watch.playing.as_ref().map(|p| p.name.clone());
         }
@@ -680,14 +742,14 @@ impl Daemon {
         self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
         self.watch.set_own(&self.settings.games);
         self.bind_shortcuts();
-        if restarts && !self.paused {
+        if restarts && self.thread.is_some() {
             if self.filming() {
                 self.later = true;
             } else {
-                self.stop_recorder();
-                self.start_recorder();
+                self.restart_recorder();
             }
         }
+        self.sync_recorder();
         if !self.settings.discord {
             self.discord = None;
             self.playing = None;
@@ -722,7 +784,8 @@ impl Daemon {
     fn format_stats(&self) -> String {
         let s = self.shared.stats.lock().unwrap().clone();
         format!(
-            "screen={}\nsource={}x{}@{:.0}\nvideo={}x{}@{}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\ndev0={}\ndev1={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\n",
+            "game={}\nscreen={}\nsource={}x{}@{:.0}\nvideo={}x{}@{}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\ndev0={}\ndev1={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\n",
+            self.watch.playing.as_ref().map_or("", |g| &g.name),
             s.screen, s.source.0, s.source.1, s.source.2,
             s.video.0, s.video.1, s.video.2,
             s.encoder, s.conversion, s.limit, s.ms,
@@ -800,6 +863,7 @@ pub fn run(again: bool, paused: bool) {
         shared: Shared::new(),
         thread: None,
         paused,
+        picking: false,
         flash_until: None,
         film_asked: false,
         later: false,
@@ -816,15 +880,17 @@ pub fn run(again: bool, paused: bool) {
     d.watch.set_own(&d.settings.games);
     d.bind_shortcuts();
 
-    if !paused {
-        d.start_recorder();
-    }
+    d.shared = d.new_shared();
+    d.watch.look(1);
+    let no_screen = std::env::var("WAYLAND_DISPLAY").map_or(false, |v| !v.is_empty()) && d.settings.restore_token.is_empty();
+    d.picking = d.settings.on_game && no_screen;
+    d.sync_recorder();
     // Rescue any interrupted continuous recordings left by a crash/power cut
     film::rescue_later(d.settings.folder.clone(), d.naming(), d.shared.clone());
 
     d.update_tray();
     if !again && !paused {
-        popup("ready", None, &d.settings.screen);
+        popup(if d.wanted() && !d.picking { "ready" } else { "waiting" }, None, &d.settings.screen);
     }
 
     let mut last_tick = Instant::now();
@@ -837,11 +903,7 @@ pub fn run(again: bool, paused: bool) {
                 DaemonEvent::Command(cmd) => match cmd {
                     CMD_SAVE => d.trigger_save(0),
                     CMD_RECORD => d.toggle_record(),
-                    CMD_PAUSE => {
-                        d.paused = !d.paused;
-                        if d.paused { d.stop_recorder(); } else { d.start_recorder(); }
-                        d.update_tray();
-                    }
+                    CMD_PAUSE => d.toggle_pause(),
                     CMD_SETTINGS => open_ui(&[]),
                     CMD_FOLDER => open_folder(&d.settings.folder),
                     CMD_AUTOSTART => {
@@ -901,8 +963,9 @@ pub fn run(again: bool, paused: bool) {
                     }
                     if d.later && !d.filming() {
                         d.later = false;
-                        d.stop_recorder();
-                        d.start_recorder();
+                        if d.thread.is_some() {
+                            d.restart_recorder();
+                        }
                     }
                     d.update_tray();
                 }
@@ -926,15 +989,15 @@ pub fn run(again: bool, paused: bool) {
                     } else if cmd == "RESET_SCREEN" {
                         d.settings.restore_token.clear();
                         let _ = d.settings.save();
-                        if !d.paused {
-                            d.stop_recorder();
-                            d.start_recorder();
+                        if d.thread.is_some() {
+                            d.restart_recorder();
                         }
+                        // Ask now, also when no game is open
+                        d.picking = d.settings.on_game;
+                        d.sync_recorder();
                         "OK".into()
                     } else if cmd == "PAUSE" {
-                        d.paused = !d.paused;
-                        if d.paused { d.stop_recorder(); } else { d.start_recorder(); }
-                        d.update_tray();
+                        d.toggle_pause();
                         "OK".into()
                     } else if cmd == "RECORD" {
                         d.toggle_record();
@@ -974,8 +1037,11 @@ pub fn run(again: bool, paused: bool) {
             d.watch.look((d.settings.longest() as usize / 2).max(1));
             *d.shared.film_game.lock().unwrap() = d.watch.playing.as_ref().map(|g| g.name.clone());
             d.sync_discord();
+            if d.sync_recorder() && d.watch.playing.is_some() {
+                popup("ready", None, &d.settings.screen);
+            }
 
-            if !d.paused {
+            if d.thread.is_some() {
                 let st = d.shared.state.load(Ordering::Relaxed);
                 let fails = d.shared.fails.load(Ordering::Relaxed);
                 let beat = d.shared.beat.load(Ordering::Relaxed);

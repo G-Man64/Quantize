@@ -336,7 +336,7 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
             crate::encoder::EncoderSpeed::from_u32(s.enc_preset).label(),
         )),
         ("Recorded screen", own(&s.screen).into()),
-        ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
+        ("Replay", format!("{}, {}", if s.disk { "on the disk" } else { "in RAM" }, if s.on_game { "only while a game is open" } else { "always on" })),
         ("Audio tracks", if s.audio_tracks == 0 { "automatic".into() } else { format!("{} custom", s.audio_tracks) }),
         ("Desktop sound", if s.desktop_audio { format!("on, device {}", own(&s.sound_device)) } else { on(false) }),
         ("Microphone", if s.mic { format!("on, device {}, {} %", own(&s.mic_device), s.mic_volume) } else { on(false) }),

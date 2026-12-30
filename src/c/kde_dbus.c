@@ -31,7 +31,7 @@ typedef struct {
     volatile int dirty;
 
     /* Tray state */
-    int state;        /* 0=starting, 2=recording, 3=error, 4=paused */
+    int state;        /* 0=starting, 2=recording, 3=error, 4=paused, 5=waiting for a game */
     int filming;
     int flash;
     int autostart;

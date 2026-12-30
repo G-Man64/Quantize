@@ -21,6 +21,7 @@ A fast, lightweight game clipper and instant replay recorder for Linux, written 
 ## Features
 
 - **Instant replay:** keeps the last 30 seconds of gameplay ready (configurable from 5 seconds to 10 minutes), stored in RAM or on disk. Press `F8` to save an MP4 clip, or set up to 4 hotkeys with different clip lengths.
+- **Replay only while gaming (optional):** turn on **Settings → Games → Only while a game is open** and the replay starts when a game opens and stops 30 seconds after it closes. Nothing is captured in between, and `Ctrl+F8` still records at any time.
 - **Full recordings:** press `Ctrl+F8` to start and stop a continuous recording for a whole match or tutorial. It shares the same encoder as the replay buffer so there is no extra GPU hit, and if your PC crashes or loses power, Quantize recovers the recording next time it starts (losing at most the last second).
 - **Light on GPU and RAM:** captures and encodes straight on your GPU with selectable **H.264**, **HEVC (H.265)**, and **AV1** codecs plus **Performance / Balanced / Quality** GPU speed presets (NVIDIA NVENC, AMD and Intel VA-API, with CPU fallback) and drops to near-zero usage when the screen is still. The recorder and the window run in separate processes, so closing the window frees all UI memory while clipping stays active in the system tray.
 - **Multi-track audio:** records game sound, voice chat, and your microphone through PipeWire. Every clip includes a full mixed track for normal playback, plus separate tracks — automatic **Game**, **Voice**, and **Microphone** splitting (when Sound device is set to **Same as system**), or up to 6 custom audio tracks — so you can adjust or mute voices later.
@@ -78,6 +79,7 @@ For readers who want to know what is under the hood:
 | **Idle efficiency** | Event-driven compositor frames plus H.264 P-skip repeat frames keep constant frame rate with near-zero idle GPU/CPU usage. |
 | **Audio** | PipeWire 48 kHz stereo → 320 kbps AAC, timestamp-anchored to video with silent-frame skipping so audio never drifts. |
 | **Smart-Cut editor** | Byte-for-byte H.264 stream copy, re-encoding only the partial leading GOP, plus multi-track AAC remix and faststart MP4 output. |
+| **Game detection** | Looks through `/proc` every 2 seconds: games you added, Steam app ids with their local manifest, Lutris, Minecraft, Discord's list of detectable games, then Heroic and non-Steam shortcuts by program name. |
 | **Desktop & IPC** | KDE `StatusNotifierItem` + `DBusMenu` tray, `GlobalShortcuts` portal, OS-native `org.freedesktop.Notifications` alerts, and a Unix socket at `$XDG_RUNTIME_DIR/quantize.sock`. |
 
 ## Command line

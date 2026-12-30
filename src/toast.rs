@@ -22,6 +22,10 @@ pub enum Kind {
     Failed,
     Hotkey,
     Ready,
+    /// The replay starts later, with a game.
+    Waiting,
+    /// A clip key, but no game is open.
+    NoGame,
     Stopped,
     Again,
     Update,
@@ -38,6 +42,8 @@ impl Kind {
             "saved" => Kind::Saved,
             "failed" => Kind::Failed,
             "hotkey" => Kind::Hotkey,
+            "waiting" => Kind::Waiting,
+            "nogame" => Kind::NoGame,
             "stopped" => Kind::Stopped,
             "again" => Kind::Again,
             "update" => Kind::Update,
@@ -51,7 +57,7 @@ impl Kind {
     }
 
     pub fn is_bad(self) -> bool {
-        matches!(self, Kind::Failed | Kind::Hotkey | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)
+        matches!(self, Kind::Failed | Kind::Hotkey | Kind::NoGame | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)
     }
 
     pub fn text(self, hotkey: &str, keys: &str, record: Option<&str>, len: Option<f64>) -> (String, String, &'static str) {
@@ -60,6 +66,8 @@ impl Kind {
             Kind::Failed => ("Clip not saved".into(), "Check save folder".into(), icons::ALERT_TRIANGLE),
             Kind::Hotkey => (format!("{hotkey} is in use"), "Pick another hotkey".into(), icons::KEYBOARD),
             Kind::Ready => ("Replay ready".into(), keys.to_string(), icons::PLAYER_RECORD),
+            Kind::Waiting => ("Waiting for a game".into(), "Replay starts when you open one".into(), icons::DEVICE_GAMEPAD_2),
+            Kind::NoGame => ("No replay to save".into(), "No game found. Add yours in Settings → Games".into(), icons::DEVICE_GAMEPAD_2),
             Kind::Stopped => ("Replay paused on error".into(), "Restarting automatically".into(), icons::ALERT_TRIANGLE),
             Kind::Again => ("Replay resumed".into(), "Buffer restarted".into(), icons::PLAYER_RECORD),
             Kind::Update => (format!("Quantize {hotkey} available"), "Open Quantize to update".into(), icons::DOWNLOAD),
@@ -151,7 +159,7 @@ pub fn run(kind_str: &str, path: Option<PathBuf>) {
     let kind = Kind::from_arg(kind_str);
     let s = Settings::load();
     let good = matches!(kind, Kind::Saved | Kind::Filmed);
-    let play_sound = s.sound && (good || matches!(kind, Kind::Failed | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept));
+    let play_sound = s.sound && (good || matches!(kind, Kind::Failed | Kind::NoGame | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept));
 
     // Start sound concurrently so the OS notification fires immediately without waiting for audio playback.
     let sound_thread = play_sound.then(|| {
