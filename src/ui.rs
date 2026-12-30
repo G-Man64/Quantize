@@ -1531,6 +1531,30 @@ impl UiState {
         let was_page = self.page;
         let was_clip = self.player.as_ref().map(|p| p.path.clone());
         let favs_had: Vec<PathBuf> = paths.iter().filter(|p| self.favorites.contains(*p)).cloned().collect();
+
+        // Snapshot the next (or fallback previous) visible clip before recycling so deleting
+        // the active clip in Viewer/Editor advances cleanly and autoplays it instead of bouncing to Library.
+        let deleted_set: HashSet<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let deleting_active = was_clip.as_ref().is_some_and(|c| deleted_set.contains(c.as_path()));
+        let next_clip = if deleting_active && matches!(was_page, Page::Viewer | Page::Editor) {
+            let cur = was_clip.as_ref().unwrap();
+            let vis = self.visible_clips();
+            vis.iter().position(|c| &c.path == cur).and_then(|cur_idx| {
+                vis[cur_idx + 1..]
+                    .iter()
+                    .find(|c| !deleted_set.contains(c.path.as_path()))
+                    .or_else(|| {
+                        vis[..cur_idx]
+                            .iter()
+                            .rev()
+                            .find(|c| !deleted_set.contains(c.path.as_path()))
+                    })
+                    .map(|c| c.path.clone())
+            })
+        } else {
+            None
+        };
+
         let (moved, trashed) = media::recycle(&paths, false);
         let pairs: Vec<(PathBuf, PathBuf)> = moved.into_iter().zip(trashed).collect();
         if !pairs.is_empty() {
@@ -1542,12 +1566,17 @@ impl UiState {
                 }
             }
             self.save_favorites();
-            if was_clip.as_ref().map_or(false, |c| pairs.iter().any(|(o, _)| o == c)) {
-                self.close_player();
-                self.page = Page::Library;
-            }
+            let active_moved = was_clip.as_ref().is_some_and(|c| pairs.iter().any(|(o, _)| o == c));
             self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
             self.rescan();
+            if active_moved {
+                if let Some(next) = next_clip.filter(|p| p.exists()) {
+                    self.open_clip(next, was_page == Page::Editor);
+                } else {
+                    self.close_player();
+                    self.page = Page::Library;
+                }
+            }
             self.notify("Moved to Trash · Ctrl+Z to undo", false);
         }
     }
@@ -5365,6 +5394,58 @@ mod tests {
         st.execute(Action::UndoDelete, &canvas);
         assert!(clip.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_in_viewer_autoplays_next_clip_and_falls_back_to_library_when_empty() {
+        let dir = std::env::temp_dir().join(format!("quantize-del-next-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_a = dir.join("clip_a.mp4");
+        let clip_b = dir.join("clip_b.mp4");
+        let clip_c = dir.join("clip_c.mp4");
+        make_test_mp4(&clip_a, 1, 30);
+        std::fs::copy(&clip_a, &clip_b).unwrap();
+        std::fs::copy(&clip_a, &clip_c).unwrap();
+
+        let canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.settings = Settings { unread: true, folder: dir.clone(), sort: 4, confirm_dialogs: false, ..Default::default() };
+        st.rescan();
+        // Sort=4 (Name) -> visible order is [clip_a, clip_b, clip_c]
+        st.open_clip(clip_a.clone(), false);
+        assert_eq!(st.page, Page::Viewer);
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(clip_a.as_path()));
+
+        // 1. Delete clip_a -> stays in Viewer and autoplays clip_b!
+        st.execute(Action::DeleteClips(vec![clip_a.clone()]), &canvas);
+        assert!(!clip_a.exists());
+        assert_eq!(st.page, Page::Viewer);
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(clip_b.as_path()));
+        assert!(st.player.as_ref().unwrap().playing);
+
+        // 2. Move to last clip (clip_c) and delete it -> falls back to previous remaining clip (clip_b) and autoplays!
+        st.open_clip(clip_c.clone(), false);
+        st.execute(Action::DeleteClips(vec![clip_c.clone()]), &canvas);
+        assert!(!clip_c.exists());
+        assert_eq!(st.page, Page::Viewer);
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(clip_b.as_path()));
+        assert!(st.player.as_ref().unwrap().playing);
+
+        // 3. Delete the final remaining clip (clip_b) -> returns cleanly to Library with no player!
+        st.execute(Action::DeleteClips(vec![clip_b.clone()]), &canvas);
+        assert!(!clip_b.exists());
+        assert_eq!(st.page, Page::Library);
+        assert!(st.player.is_none());
+
+        // 4. Undo restores clip_b and re-opens it in Viewer!
+        st.execute(Action::UndoDelete, &canvas);
+        assert!(clip_b.exists());
+        assert_eq!(st.page, Page::Viewer);
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(clip_b.as_path()));
+
+        st.close_player();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
