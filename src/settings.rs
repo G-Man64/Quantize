@@ -290,6 +290,8 @@ pub struct Settings {
     pub sidebar: bool,
     /// The sidebar shows the names next to the icons. Off: only on hover.
     pub sidebar_wide: bool,
+    /// Ask for confirmation before actions such as deleting clips.
+    pub confirm_dialogs: bool,
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -349,6 +351,7 @@ impl Default for Settings {
             ],
             sidebar: true,
             sidebar_wide: true,
+            confirm_dialogs: true,
             unread: false,
         }
     }
@@ -508,6 +511,7 @@ impl Settings {
                 ("track_5", _) => s.track_devices[5] = v.into(),
                 ("sidebar", _) => s.sidebar = flag,
                 ("sidebar_wide", _) => s.sidebar_wide = flag,
+                ("confirm_dialogs", _) => s.confirm_dialogs = flag,
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
                 _ => {}
             }
@@ -543,7 +547,7 @@ impl Settings {
             None => String::new(),
         };
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\nconfirm_dialogs={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -586,6 +590,7 @@ impl Settings {
             self.ui_scale,
             self.sidebar as u32,
             self.sidebar_wide as u32,
+            self.confirm_dialogs as u32,
             self.audio_tracks,
             self.track_devices.iter().enumerate().map(|(i, t)| format!("track_{i}={t}\n")).collect::<String>(),
             self.games.iter().map(|g| format!("game={}|{}\n", g.0, g.1)).collect::<String>()
@@ -641,7 +646,7 @@ impl Settings {
         a.restore_token = new.restore_token.clone();
         // This decides when the recorder runs, not how. See `Daemon::sync_recorder`.
         a.on_game = new.on_game;
-        (a.ui_scale, a.sidebar, a.sidebar_wide) = (new.ui_scale, new.sidebar, new.sidebar_wide);
+        (a.ui_scale, a.sidebar, a.sidebar_wide, a.confirm_dialogs) = (new.ui_scale, new.sidebar, new.sidebar_wide, new.confirm_dialogs);
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());
@@ -731,7 +736,7 @@ mod tests {
             &|s| s.disk = !s.disk,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 24] = [
+        let no: [&dyn Fn(&mut Settings); 25] = [
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,
             &|s| s.hotkey_vk = 0x70,
@@ -752,6 +757,7 @@ mod tests {
             &|s| s.updates = !s.updates,
             &|s| s.sidebar = !s.sidebar,
             &|s| s.sidebar_wide = !s.sidebar_wide,
+            &|s| s.confirm_dialogs = !s.confirm_dialogs,
             &|s| s.log = !s.log,
             &|s| s.told = "9.9.9".into(),
             &|s| s.on_game = !s.on_game,
@@ -944,6 +950,26 @@ mod tests {
         let loaded_av1 = Settings::load_from(&p);
         assert_eq!(loaded_av1.codec, 2);
         assert_eq!(loaded_av1.enc_preset, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_dialogs_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("quantize-confirm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("quantize.ini");
+
+        let mut s = Settings::default();
+        assert!(s.confirm_dialogs);
+        s.confirm_dialogs = false;
+        s.save_to(&p).unwrap();
+        assert!(!Settings::load_from(&p).confirm_dialogs);
+
+        s.confirm_dialogs = true;
+        s.save_to(&p).unwrap();
+        assert!(Settings::load_from(&p).confirm_dialogs);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
