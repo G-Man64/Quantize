@@ -239,13 +239,13 @@ impl UiState {
             self.editor_sidebar_rect = side;
             c.fill(side, 10.0, WELL);
             c.ring(side.grow(-0.5), 9.5, wa(0.08), 1.0);
-            let clips = self.visible_clips();
+            let clips = self.editor_clips();
             let active_idx = clips.iter().position(|cl| cl.path == path);
             let count_txt = match active_idx {
                 Some(i) => format!("{}/{}", i + 1, clips.len()),
                 None => format!("{}", clips.len()),
             };
-            c.text("Clips", r(side.x + 12.0, side.y + 8.0, side.w - 64.0, 22.0), 13.0, true, Al::L, SUB);
+            c.text("Raw clips", r(side.x + 12.0, side.y + 8.0, side.w - 64.0, 22.0), 13.0, true, Al::L, SUB);
             c.text(&count_txt, r(side.right() - 62.0, side.y + 8.0, 50.0, 22.0), 11.5, false, Al::R, DIM);
 
             let list = r(side.x + 4.0, side.y + 34.0, side.w - 8.0, (side.h - 40.0).max(1.0));

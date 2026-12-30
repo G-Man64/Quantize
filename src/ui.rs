@@ -1231,10 +1231,46 @@ impl UiState {
         self.visible_indices().into_iter().map(|i| self.clips[i].clone()).collect()
     }
 
+    /// Raw clips shown in the Editor sidebar (always raw-only, respecting active favorites/game/search filters).
+    pub(super) fn editor_clip_indices(&self) -> Vec<usize> {
+        let q = self.search.trim().to_lowercase();
+        let mut out = Vec::with_capacity(self.clips.len());
+        for (i, c) in self.clips.iter().enumerate() {
+            if c.kind != media::ClipKind::Raw {
+                continue;
+            }
+            if self.fav_only && !self.favorites.contains(&c.path) {
+                continue;
+            }
+            if let Some(ref gf) = self.game_filter {
+                if c.game.as_deref() != Some(gf.as_str()) {
+                    continue;
+                }
+            }
+            if !q.is_empty() {
+                let hit = c.name().to_lowercase().contains(&q)
+                    || c.game.as_deref().unwrap_or("").to_lowercase().contains(&q);
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(i);
+        }
+        out
+    }
+
+    pub(super) fn editor_clips(&self) -> Vec<Clip> {
+        self.editor_clip_indices().into_iter().map(|i| self.clips[i].clone()).collect()
+    }
+
     /// Returns `(position_badge, clip_name, is_cut)` for the active clip in Viewer or Editor.
     pub(super) fn active_clip_header_info(&self) -> Option<(String, String, bool)> {
         let cur = self.player.as_ref().map(|p| &p.path)?;
-        let vis = self.visible_indices();
+        let vis = if self.page == Page::Editor {
+            self.editor_clip_indices()
+        } else {
+            self.visible_indices()
+        };
         let name = cur.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let is_cut = self.clips.iter().find(|c| &c.path == cur).is_some_and(|c| c.kind == media::ClipKind::Cut);
         if let Some(pos) = vis.iter().position(|&i| &self.clips[i].path == cur) {
@@ -1248,7 +1284,7 @@ impl UiState {
 
     /// Keep the active clip visible in the Editor's clip sidebar when stepping through clips.
     fn ensure_editor_sidebar_visible(&mut self, path: &Path) {
-        let vis = self.visible_indices();
+        let vis = self.editor_clip_indices();
         let Some(idx) = vis.iter().position(|&i| self.clips[i].path == path) else { return };
         let row_h = 34.0f32;
         let list_h = (self.editor_sidebar_rect.h - 40.0).max(200.0);
@@ -1706,7 +1742,7 @@ impl UiState {
         custom_name: Option<String>,
     ) {
         let next_clip = if advance_next {
-            let vis = self.visible_clips();
+            let vis = self.editor_clips();
             vis.iter().position(|c| c.path == src).and_then(|idx| {
                 vis.get(idx + 1).map(|c| c.path.clone())
             })
@@ -1940,7 +1976,11 @@ impl UiState {
         let deleting_active = was_clip.as_ref().is_some_and(|c| deleted_set.contains(c.as_path()));
         let next_clip = if deleting_active && matches!(was_page, Page::Viewer | Page::Editor) {
             let cur = was_clip.as_ref().unwrap();
-            let vis = self.visible_clips();
+            let vis = if was_page == Page::Editor {
+                self.editor_clips()
+            } else {
+                self.visible_clips()
+            };
             vis.iter().position(|c| &c.path == cur).and_then(|cur_idx| {
                 vis[cur_idx + 1..]
                     .iter()
@@ -1951,6 +1991,10 @@ impl UiState {
                             .rev()
                             .find(|c| !deleted_set.contains(c.path.as_path()))
                     })
+                    .map(|c| c.path.clone())
+            }).or_else(|| {
+                vis.iter()
+                    .find(|c| !deleted_set.contains(c.path.as_path()))
                     .map(|c| c.path.clone())
             })
         } else {
@@ -1990,10 +2034,11 @@ impl UiState {
         match act {
             Action::Page(p) => {
                 self.listening_key = None;
-                // The editor needs a clip: the newest one, when none is open.
+                // The editor needs a clip: the newest raw clip (falling back to any clip), when none is open.
                 if p == Page::Editor && self.player.is_none() {
-                    match self.visible_clips().first() {
-                        Some(c) => self.open_clip(c.path.clone(), true),
+                    let first = self.editor_clips().into_iter().next().or_else(|| self.visible_clips().into_iter().next());
+                    match first {
+                        Some(c) => self.open_clip(c.path, true),
                         None => self.notify("Save a clip first, then you can edit it here", false),
                     }
                     return;
@@ -2393,7 +2438,11 @@ impl UiState {
                 }
             }
             Action::PrevClip | Action::NextClip => {
-                let vis = self.visible_clips();
+                let vis = if self.page == Page::Editor {
+                    self.editor_clips()
+                } else {
+                    self.visible_clips()
+                };
                 if let Some(cur) = self.player.as_ref().map(|p| p.path.clone()) {
                     if let Some(idx) = vis.iter().position(|c| c.path == cur) {
                         let next_i = if matches!(act, Action::PrevClip) {
@@ -2404,6 +2453,8 @@ impl UiState {
                         if next_i != idx {
                             self.open_clip(vis[next_i].path.clone(), self.page == Page::Editor);
                         }
+                    } else if let Some(first) = vis.first() {
+                        self.open_clip(first.path.clone(), self.page == Page::Editor);
                     }
                 }
             }
@@ -6798,7 +6849,11 @@ mod tests {
         assert!(st.favorites.contains(&cut_b) && !st.favorites.contains(&clip_b), "favorite status transfers to trimmed clip");
         assert!(st.compress_selected.contains(&cut_a) && st.compress_selected.contains(&cut_b), "saved cuts must auto-queue for Compress");
 
-        // 5. Library Raw / Cut filter separates remaining raw clip from newly saved cuts!
+        // 5. Library Raw / Cut filter separates remaining raw clip from newly saved cuts,
+        // and Editor sidebar lists ONLY raw clips!
+        assert_eq!(st.editor_clips().len(), 1);
+        assert_eq!(st.editor_clips()[0].path, clip_c);
+        assert!(st.editor_clips().iter().all(|c| c.kind == media::ClipKind::Raw));
         st.execute(Action::SetLibKindFilter(CompressFilter::Raw), &canvas);
         assert_eq!(st.visible_clips().len(), 1);
         st.execute(Action::SetLibKindFilter(CompressFilter::Cut), &canvas);
