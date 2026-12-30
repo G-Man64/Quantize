@@ -177,7 +177,11 @@ enum Action {
     SelectNone,
     // Viewer / Editor playback
     PlayPause,
+    VideoSurfaceClick,
     SeekBar,
+    VolumeSlider,
+    Screenshot,
+    ToggleStats,
     StepSec(f64),
     StepFrame(i32),
     PrevClip,
@@ -634,6 +638,11 @@ struct UiState {
     strip_for: Option<PathBuf>,
     mixer_open: bool,
     fullscreen: bool,
+    player_osd: Option<(String, Instant)>,
+    player_stats_open: bool,
+    present_fps: f32,
+    last_mouse_move: Instant,
+    last_video_click: Option<(Instant, (f32, f32))>,
     dragging: Option<Action>,
     drag_bar: R,
     drag_was_playing: bool,
@@ -798,6 +807,11 @@ impl UiState {
             strip_for: None,
             mixer_open: false,
             fullscreen: false,
+            player_osd: None,
+            player_stats_open: false,
+            present_fps: 0.0,
+            last_mouse_move: Instant::now(),
+            last_video_click: None,
             dragging: None,
             drag_bar: R::default(),
             drag_was_playing: false,
@@ -1513,7 +1527,7 @@ impl UiState {
         }
     }
 
-    fn execute(&mut self, act: Action, _canvas: &Canvas) {
+    fn execute(&mut self, act: Action, canvas: &Canvas) {
         if !matches!(act, Action::OpenMenu(_) | Action::Nop) {
             self.menu = None;
         }
@@ -1676,19 +1690,58 @@ impl UiState {
                 if let Some(ref mut pl) = self.player {
                     if pl.playing {
                         pl.set_playing(false);
+                        self.show_osd("Paused");
                     } else {
                         if pl.speed < 0.0 {
                             pl.speed = 1.0;
                         }
                         pl.set_playing(true);
+                        self.show_osd("Playing");
                     }
                 }
+            }
+            Action::VideoSurfaceClick => {
+                let now = Instant::now();
+                let pos = self.mouse;
+                let is_double = self.last_video_click.is_some_and(|(t, (lx, ly))| {
+                    now.duration_since(t) <= Duration::from_millis(320) && (pos.0 - lx).hypot(pos.1 - ly) <= 8.0
+                });
+                if is_double && self.page == Page::Viewer {
+                    self.last_video_click = None;
+                    // Undo the play/pause toggle from click 1 and toggle fullscreen (Haruna/mpv feel)
+                    if let Some(ref mut pl) = self.player {
+                        let next = !pl.playing;
+                        pl.set_playing(next);
+                    }
+                    self.execute(Action::ToggleFullscreen, canvas);
+                } else {
+                    self.last_video_click = Some((now, pos));
+                    self.execute(Action::PlayPause, canvas);
+                }
+            }
+            Action::Screenshot => {
+                let folder = self.settings.folder.clone();
+                if let Some(ref pl) = self.player {
+                    match pl.save_screenshot(&folder) {
+                        Ok(p) => {
+                            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("screenshot.png");
+                            self.show_osd(format!("Saved frame · {name}"));
+                            self.notify(format!("Saved screenshot: {name}"), false);
+                        }
+                        Err(e) => self.notify(e, true),
+                    }
+                }
+            }
+            Action::ToggleStats => {
+                self.player_stats_open = !self.player_stats_open;
             }
             Action::StepSec(dt) => {
                 if let Some(ref mut pl) = self.player {
                     let t = (pl.pos + dt).clamp(0.0, pl.duration);
                     let dur = pl.duration;
                     pl.seek(t);
+                    let sign = if dt >= 0.0 { "+" } else { "" };
+                    self.show_osd(format!("{sign}{:.0}s  ·  {}", dt, clock(t)));
                     if self.page == Page::Editor {
                         self.editor_ensure_visible(t, dur);
                     }
@@ -1753,6 +1806,7 @@ impl UiState {
                 if let Some(ref mut pl) = self.player {
                     let next = !pl.loop_selection;
                     pl.set_loop_selection(next);
+                    self.show_osd(if next { "Loop: On" } else { "Loop: Off" });
                 }
             }
             Action::CycleSpeed => {
@@ -1763,6 +1817,7 @@ impl UiState {
                         .find(|&s| s > pl.speed + 0.05)
                         .unwrap_or(editor_page::SPEED_STEPS[0]);
                     pl.set_speed(next);
+                    self.show_osd(format!("Speed {}", editor_page::speed_label(next)));
                 }
             }
             Action::ZoomTimeline(factor) => {
@@ -1806,9 +1861,15 @@ impl UiState {
                 }
             }
             Action::ToggleMute => {
-                if let Some(ref mut pl) = self.player {
+                let osd = if let Some(ref mut pl) = self.player {
                     pl.muted = !pl.muted;
                     pl.sync_audio(None);
+                    Some(if pl.muted { "Muted".into() } else { format!("Volume {}%", (pl.volume * 100.0).round() as u32) })
+                } else {
+                    None
+                };
+                if let Some(msg) = osd {
+                    self.show_osd(msg);
                 }
             }
             Action::ToggleFullscreen => {
@@ -2137,6 +2198,7 @@ impl UiState {
                 self.notify("Choose capture monitor in the KDE portal prompt", false);
             }
             Action::SeekBar
+            | Action::VolumeSlider
             | Action::DragTrimA
             | Action::DragTrimB
             | Action::DragTrimRegion
@@ -2159,6 +2221,7 @@ impl UiState {
     fn hit(&mut self, rect: R, action: Action) -> bool {
         let cursor = match action {
             Action::SeekBar
+            | Action::VolumeSlider
             | Action::DragTrimA
             | Action::DragTrimB
             | Action::MasterGainSlider
@@ -2746,22 +2809,172 @@ impl UiState {
         self.scrollbar(c, r(area.right() - 10.0, grid.y, 6.0, grid.h), grid.h, self.lib_scroll, max_scroll, Action::ScrollBarLib);
     }
 
+    fn show_osd(&mut self, msg: impl Into<String>) {
+        self.player_osd = Some((msg.into(), Instant::now()));
+    }
+
+    fn set_player_volume(&mut self, vol: f32, persist: bool) {
+        let vol = vol.clamp(0.0, 1.0);
+        let pct = (vol * 100.0).round() as u32;
+        if let Some(ref mut pl) = self.player {
+            pl.volume = vol;
+            pl.muted = vol < 0.005;
+            pl.sync_audio(None);
+        }
+        self.settings.volume = pct;
+        if persist {
+            self.save_settings();
+        }
+        self.show_osd(if pct == 0 { "Muted".into() } else { format!("Volume {pct}%") });
+    }
+
+    fn step_player_speed(&mut self, dir: i32) {
+        const FINE_SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+        if let Some(ref mut pl) = self.player {
+            let cur = pl.speed.max(0.25);
+            let next = if dir > 0 {
+                FINE_SPEEDS.iter().copied().find(|&s| s > cur + 0.02).unwrap_or(*FINE_SPEEDS.last().unwrap())
+            } else {
+                FINE_SPEEDS.iter().rev().copied().find(|&s| s < cur - 0.02).unwrap_or(FINE_SPEEDS[0])
+            };
+            pl.set_speed(next);
+            self.show_osd(format!("Speed {}", editor_page::speed_label(next)));
+        }
+    }
+
+    fn fullscreen_hud_visible(&self, playing: bool) -> bool {
+        if !self.fullscreen {
+            return true;
+        }
+        !playing
+            || self.dragging.is_some()
+            || self.mixer_open
+            || self.editor_shortcuts_open
+            || self.player_stats_open
+            || self.last_mouse_move.elapsed() < Duration::from_millis(2200)
+            || self.mouse.1 >= self.h - 110.0
+    }
+
+    /// Haruna-style floating hover thumbnail preview + exact timestamp above the seekbar/timeline.
+    fn draw_hover_preview(&mut self, c: &mut Canvas, track: R, hx: f32, anchor_y: f32, ht: f64) {
+        if let Some(ref mut pl) = self.player {
+            pl.request_hover_preview(ht);
+        }
+        let thumb_opt = self.player.as_ref().and_then(|p| p.hover_thumb.as_ref().map(|(_, img)| img.clone()));
+        let (ar, thumb_w) = if let Some(ref pl) = self.player {
+            (pl.w.max(1) as f32 / pl.h.max(1) as f32, 196.0f32)
+        } else {
+            (16.0 / 9.0, 196.0f32)
+        };
+        let thumb_h = (thumb_w / ar.clamp(0.75, 2.6)).clamp(76.0, 136.0);
+        let card_w = thumb_w + 8.0;
+        let card_h = thumb_h + 26.0;
+        let cx = (hx - card_w * 0.5).clamp(track.x, (track.right() - card_w).max(track.x));
+        let cy = (anchor_y - card_h - 8.0).max(12.0);
+        let card = r(cx, cy, card_w, card_h);
+
+        c.shadow(card, 9.0, 10.0, 0.72);
+        c.fill(card, 9.0, C(0x141414, 0.96));
+        c.ring(card.grow(-0.5), 8.5, wa(0.22), 1.0);
+
+        let img_r = r(card.x + 4.0, card.y + 4.0, thumb_w, thumb_h);
+        if let Some(img) = thumb_opt {
+            c.image(&img, img_r, 6.0);
+        } else {
+            c.fill(img_r, 6.0, C(0x090909, 1.0));
+        }
+
+        let lbl = clock_precise(ht);
+        c.text(&lbl, r(card.x + 4.0, img_r.bottom() + 2.0, thumb_w, 18.0), 11.0, true, Al::C, TEXT);
+    }
+
+    /// Draws transient Haruna-style OSD pill + optional mpv-style technical Stats Overlay on the video well.
+    fn draw_player_overlays(&mut self, c: &mut Canvas, vid: R) {
+        // 1. Transient OSD Pill (top-right or top-center fade-out feedback)
+        if let Some((ref msg, at)) = self.player_osd {
+            let age = at.elapsed().as_secs_f32();
+            if age < 1.25 {
+                let alpha = if age > 0.9 { ((1.25 - age) / 0.35).clamp(0.0, 1.0) } else { 1.0 };
+                let bw = (c.measure(msg, 12.5, true) + 28.0).min(vid.w - 32.0);
+                let bx = vid.right() - bw - 14.0;
+                let by = vid.y + 14.0;
+                let pill = r(bx, by, bw, 30.0);
+                c.set_alpha(alpha);
+                c.shadow(pill, 8.0, 6.0, 0.55);
+                c.fill(pill, 8.0, C(0x0d0d0d, 0.88));
+                c.ring(pill.grow(-0.5), 7.5, wa(0.20), 1.0);
+                c.text(msg, pill, 12.5, true, Al::C, WHITE);
+                c.set_alpha(1.0);
+                if age >= 0.85 {
+                    self.mo.busy = true;
+                }
+            } else {
+                self.player_osd = None;
+            }
+        }
+
+        // 2. Live Technical Stats Overlay (`Tab` / `Shift+I` / clicking codec badge)
+        if self.player_stats_open {
+            if let Some(ref pl) = self.player {
+                let st = pl.stats();
+                let br_str = if st.bitrate > 0 {
+                    format!("{:.1} Mbps", st.bitrate as f64 / 1_000_000.0)
+                } else {
+                    "—".into()
+                };
+                let rows: Vec<(&str, String)> = vec![
+                    ("Video", format!("{} · {}×{} @ {:.2} fps", st.codec_name.to_uppercase(), st.w, st.h, st.fps)),
+                    ("Decoder", format!("{} (Queue {} · Cache {} · {} hits)", st.hw_name, st.queue_depth, st.cache_depth, st.cache_hits)),
+                    ("Format", format!("{} · {} · {} · {}",
+                        if st.pix_fmt_name.is_empty() { "nv12" } else { &st.pix_fmt_name },
+                        st.color_space,
+                        st.transfer,
+                        if st.full_range { "Full" } else { "Limited" })),
+                    ("Scaling", "GPU Catmull-Rom / 4×4 AA + TPDF Dither".into()),
+                    ("Output", format!("{:.1} fps present · {} decoded · {} dropped", self.present_fps, st.decoded_frames, st.dropped_frames)),
+                    ("Bitrate", br_str),
+                    ("Audio", format!("PipeWire F32 48kHz · {} trk · {} · {:.1} ms lat",
+                        pl.track_count.max(st.audio_tracks as usize),
+                        if st.streaming_audio { "Stream" } else { "Stems" },
+                        st.audio_latency_ms)),
+                    ("A/V Sync", format!("{:+.1} ms · Speed {}", st.av_sync_ms, editor_page::speed_label(pl.speed))),
+                ];
+                let sw = 388.0f32.min(vid.w - 28.0);
+                let row_h = 19.0;
+                let sh = 40.0 + rows.len() as f32 * row_h;
+                let box_r = r(vid.x + 14.0, vid.y + 14.0, sw, sh);
+                c.shadow(box_r, 10.0, 8.0, 0.65);
+                c.fill(box_r, 10.0, C(0x0c0c0c, 0.88));
+                c.ring(box_r.grow(-0.5), 9.5, wa(0.18), 1.0);
+                c.text("Playback Stats (Tab)", r(box_r.x + 12.0, box_r.y + 8.0, sw - 24.0, 18.0), 12.0, true, Al::L, WHITE);
+                let mut y = box_r.y + 32.0;
+                for (k, v) in rows {
+                    c.text(k, r(box_r.x + 12.0, y, 74.0, row_h), 11.0, true, Al::L, SUB);
+                    c.text(&v, r(box_r.x + 88.0, y, sw - 98.0, row_h), 11.0, false, Al::L, TEXT);
+                    y += row_h;
+                }
+            }
+        }
+    }
+
     fn draw_viewer(&mut self, c: &mut Canvas, area: R) {
         let Some(pl) = self.player.as_ref() else {
             self.page = Page::Library;
             return;
         };
-        let (path, vw, vh, vfps, hw, dur, pos, playing, muted, vol, parts_present, part_gains, part_names, part_codecs, track_count) = (
-            pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.duration, pl.pos, pl.playing, pl.muted, pl.volume,
+        let (path, vw, vh, vfps, hw, codec_name, dur, pos, playing, speed, loop_sel, muted, vol, parts_present, part_gains, part_names, part_codecs, track_count) = (
+            pl.path.clone(), pl.w, pl.h, pl.fps, pl.hw_decoder.clone(), pl.codec_name.clone(),
+            pl.duration.max(0.1), pl.pos, pl.playing, pl.speed, pl.loop_selection, pl.muted, pl.volume,
             pl.parts_present, pl.part_gains, pl.part_names.clone(), pl.part_codecs.clone(), pl.track_count,
         );
-        let pad = if self.fullscreen { 0.0 } else { 16.0 };
-        // Below the picture: 12 + the bar 14 + 8 + the buttons 34 + 16.
-        let vid_h = area.h - 84.0 - pad;
-        let vid = r(area.x + pad, area.y + pad, area.w - 2.0 * pad, vid_h.max(120.0));
-        let vrad = if self.fullscreen { 0.0 } else { 8.0 };
+        let fs = self.fullscreen;
+        let show_hud = self.fullscreen_hud_visible(playing);
+        let pad = if fs { 0.0 } else { 16.0 };
+        let vid_h = if fs { area.h } else { (area.h - 84.0 - pad).max(120.0) };
+        let vid = r(area.x + pad, area.y + pad, area.w - 2.0 * pad, vid_h);
+        let vrad = if fs { 0.0 } else { 8.0 };
 
-        c.fill(vid, if self.fullscreen { 0.0 } else { 10.0 }, C(0x050505, 1.0));
+        c.fill(vid, if fs { 0.0 } else { 10.0 }, C(0x050505, 1.0));
         let ar = vw.max(1) as f32 / vh.max(1) as f32;
         let (mut dw, mut dh) = (vid.w, vid.w / ar);
         if dh > vid.h { dh = vid.h; dw = dh * ar; }
@@ -2772,17 +2985,36 @@ impl UiState {
         } else if let Some(img) = self.player.as_mut().and_then(|p| p.refresh_rgba_fallback(1920)) {
             c.image(&img, dst, vrad);
         }
-        let _ = self.hit(vid, Action::PlayPause);
+        let _ = self.hit(vid, Action::VideoSurfaceClick);
 
-        // Seek bar (reactive on hover/scrub)
-        let bar_y = vid.bottom() + 12.0;
-        let bar = r(area.x + 16.0, bar_y, area.w - 32.0, 14.0);
+        self.draw_player_overlays(c, vid);
+
+        if fs && !show_hud {
+            return;
+        }
+
+        // In fullscreen, draw a sleek translucent floating glass dock over the bottom of the video!
+        let (bar_y, cy, dock_x, dock_w) = if fs {
+            let dock_h = 84.0;
+            let dock = r(area.x + 20.0, area.bottom() - dock_h - 14.0, area.w - 40.0, dock_h);
+            c.shadow(dock, 12.0, 10.0, 0.72);
+            c.fill(dock, 12.0, C(0x101010, 0.90));
+            c.ring(dock.grow(-0.5), 11.5, wa(0.18), 1.0);
+            let _ = self.hit_ex(dock, Action::Nop, CursorIcon::Default, None);
+            (dock.y + 12.0, dock.y + 36.0, dock.x + 14.0, dock.w - 28.0)
+        } else {
+            let by = vid.bottom() + 12.0;
+            (by, by + 22.0, area.x + 16.0, area.w - 32.0)
+        };
+
+        // Seek bar (reactive on hover/scrub + Haruna floating thumbnail preview)
+        let bar = r(dock_x, bar_y, dock_w, 14.0);
         self.track = bar;
-        let s_hov = self.hit(bar, Action::SeekBar) || self.dragging == Some(Action::SeekBar);
+        let s_hov = self.hit_ex(bar, Action::SeekBar, CursorIcon::EwResize, None) || self.dragging == Some(Action::SeekBar);
         let sh = self.mo.on("seek_hov", s_hov, 12.0);
-        let bh = 4.0 + 2.0 * sh;
+        let bh = 4.0 + 2.5 * sh;
         let cy_bar = bar.y + 7.0;
-        c.fill(r(bar.x, cy_bar - bh * 0.5, bar.w, bh), bh * 0.5, mix(C(0x2a2a2a, 1.0), C(0x3a3a3a, 1.0), sh));
+        c.fill(r(bar.x, cy_bar - bh * 0.5, bar.w, bh), bh * 0.5, mix(C(0x2a2a2a, 1.0), C(0x3e3e3e, 1.0), sh));
         let frac = (pos / dur.max(0.01)) as f32;
         let sx = bar.x + bar.w * frac.clamp(0.0, 1.0);
         c.fill(r(bar.x, cy_bar - bh * 0.5, bar.w * frac.clamp(0.0, 1.0), bh), bh * 0.5, WHITE);
@@ -2791,55 +3023,91 @@ impl UiState {
         }
         c.circle(sx, cy_bar, 5.5 + 2.0 * sh, WHITE);
 
-        // Controls row
-        let cy = bar_y + 22.0;
-        let mut x = area.x + 16.0;
-        self.btn_tip(c, r(x, cy, 36.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back\tEsc"));
-        x += 44.0;
-        self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause\tSpace"));
-        x += 46.0;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip, Some("Previous\tUp"));
-        x += 40.0;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip, Some("Next\tDown"));
-        x += 44.0;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute, Some("Mute"));
-        x += 42.0;
-        c.text(&format!("{} / {}", clock(pos), clock(dur)), r(x, cy, 108.0, 34.0), 12.5, false, Al::L, SUB);
-        x += 112.0;
-        let badge_txt = format!("{vw}×{vh} · {:.0} fps · {hw}", vfps.round());
-        let badge_w = (c.measure(&badge_txt, 11.0, true) + 16.0).clamp(110.0, 220.0);
-        let badge = r(x, cy + 5.0, badge_w, 24.0);
-        c.fill(badge, 6.0, C(0x1a1a1a, 1.0));
-        c.ring(badge.grow(-0.5), 5.5, wa(0.10), 1.0);
-        c.text(&badge_txt, badge, 11.0, true, Al::C, SUB);
+        // Hover indicator & Haruna-style floating live thumbnail preview above seekbar
+        if s_hov && self.dragging.is_none() && self.mouse.0 >= bar.x && self.mouse.0 <= bar.right() {
+            let hx = self.mouse.0;
+            let ht = (((hx - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64) * dur;
+            c.line(hx, cy_bar - bh * 0.5 - 2.0, hx, cy_bar + bh * 0.5 + 2.0, wa(0.75), 1.5);
+            self.draw_hover_preview(c, bar, hx, bar.y, ht);
+        }
 
-        // Right-side actions: Favorite, Copy, Discord, Reveal, Edit (E), Delete, Fullscreen (F)
-        let mut rx = area.right() - 16.0;
+        // Right-side actions first so left-side metadata never collides at narrow window sizes!
+        let compact = dock_w < 960.0;
+        let mut rx = dock_x + dock_w;
         rx -= 36.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if self.fullscreen { icons::MINIMIZE } else { icons::MAXIMIZE }), self.fullscreen, false, Action::ToggleFullscreen, Some("Fullscreen\tF"));
-        rx -= 90.0;
-        self.btn_tip(c, r(rx, cy, 84.0, 34.0), "Edit", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix\tE"));
+        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(if fs { icons::MINIMIZE } else { icons::MAXIMIZE }), fs, false, Action::ToggleFullscreen, Some("Fullscreen\tF"));
+        rx -= 88.0;
+        self.btn_tip(c, r(rx, cy, 82.0, 34.0), "Edit", Some(icons::SCISSORS), false, true, Action::EditClip(path.clone()), Some("Trim & mix\tE"));
+        // Speed pill (0.25x..4x with pitch-preserved audio!)
+        let sp_lbl = if speed < 0.0 { format!("-{}", editor_page::speed_label(-speed)) } else { editor_page::speed_label(speed) };
+        rx -= 48.0;
+        self.btn_tip(c, r(rx, cy, 42.0, 34.0), &sp_lbl, None, (speed - 1.0).abs() > 0.01, false, Action::CycleSpeed, Some("Playback speed\t[ / ]"));
+        // Loop toggle
+        rx -= 38.0;
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::REPEAT), loop_sel, false, Action::ToggleLoopSelection, Some("Loop playback\tB"));
+        // Audio tracks mixer
         if track_count >= 1 {
             let tlbl = if track_count >= 2 { format!("Tracks ({track_count})") } else { "Tracks".into() };
-            let tw = self.btn_w(c, &tlbl, true);
+            let tw = if compact { 34.0 } else { self.btn_w(c, &tlbl, true) };
             let any_adj = parts_present.iter().enumerate().any(|(i, &p)| p && (part_gains[i] - 1.0).abs() > 0.02);
             rx -= tw + 6.0;
-            self.btn_tip(c, r(rx, cy, tw, 34.0), &tlbl, Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open || any_adj, false, Action::ToggleMixer, Some("Audio tracks"));
+            self.btn_tip(c, r(rx, cy, tw, 34.0), if compact { "" } else { &tlbl }, Some(icons::ADJUSTMENTS_HORIZONTAL), self.mixer_open || any_adj, false, Action::ToggleMixer, Some("Audio tracks"));
         }
-        rx -= 118.0;
-        self.btn_tip(c, r(rx, cy, 112.0, 34.0), "Discord", Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy for Discord"));
-        rx -= 42.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy file"));
-        rx -= 42.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()), Some("Show in folder"));
-        rx -= 42.0;
+        // Native-resolution Screenshot (Haruna S key)
+        rx -= 38.0;
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::CAMERA), false, false, Action::Screenshot, Some("Save frame PNG\tS"));
+        // Discord quick share
+        let disc_w = if compact { 34.0 } else { 104.0 };
+        rx -= disc_w + 6.0;
+        self.btn_tip(c, r(rx, cy, disc_w, 34.0), if compact { "" } else { "Discord" }, Some(icons::BRAND_DISCORD), false, false, Action::ShareDiscord(path.clone()), Some("Compress & copy for Discord"));
+        // Copy / Reveal / Fav / Delete
+        rx -= 38.0;
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy file"));
+        rx -= 38.0;
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()), Some("Show in folder"));
+        rx -= 38.0;
         let is_fav = self.favorites.contains(&path);
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()), Some("Favorite"));
-        rx -= 42.0;
-        self.btn_tip(c, r(rx, cy, 36.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Delete\tDel"));
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::STAR), is_fav, false, Action::ToggleFav(path.clone()), Some("Favorite"));
+        rx -= 38.0;
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::TRASH), false, false, Action::DeleteClips(vec![path]), Some("Delete\tDel"));
+        let right_limit = rx - 10.0;
+
+        // Left-side transport, Volume Slider, Timecode, and Clickable Codec/Stats Badge
+        let mut x = dock_x;
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back\tEsc"));
+        x += 40.0;
+        self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause\tSpace"));
+        x += 44.0;
+        self.btn_tip(c, r(x, cy, 32.0, 34.0), "", Some(icons::PLAYER_SKIP_BACK_FILLED), false, false, Action::PrevClip, Some("Previous\tUp"));
+        x += 36.0;
+        self.btn_tip(c, r(x, cy, 32.0, 34.0), "", Some(icons::PLAYER_SKIP_FORWARD_FILLED), false, false, Action::NextClip, Some("Next\tDown"));
+        x += 38.0;
+        self.btn_tip(c, r(x, cy, 32.0, 34.0), "", Some(if muted || vol < 0.01 { icons::VOLUME_OFF } else { icons::VOLUME }), muted, false, Action::ToggleMute, Some("Mute\tM"));
+        x += 42.0;
+        // Interactive Volume Slider (Haruna-style inline control; padded 6px hitbox needs clear spacing)
+        if x + 76.0 <= right_limit {
+            let vbar = r(x, cy + 10.0, 64.0, 14.0);
+            self.slider(c, vbar, if muted { 0.0 } else { vol }, Action::VolumeSlider, Some("Volume (scroll wheel on video)"));
+            x += 78.0;
+        }
+        let tc = format!("{} / {}", clock(pos), clock(dur));
+        let tc_w = (c.measure(&tc, 12.5, false) + 8.0).min((right_limit - x).max(56.0));
+        if x + 48.0 <= right_limit {
+            c.text(&tc, r(x, cy, tc_w, 34.0), 12.5, false, Al::L, SUB);
+            x += tc_w + 8.0;
+        }
+        let badge_txt = format!("{vw}×{vh} · {:.0}fps · {} · {hw}", vfps.round(), codec_name.to_uppercase());
+        let badge_w = (c.measure(&badge_txt, 11.0, true) + 16.0).clamp(110.0, 260.0);
+        if x + badge_w <= right_limit {
+            let badge = r(x, cy + 5.0, badge_w, 24.0);
+            let bhov = self.hit_ex(badge, Action::ToggleStats, CursorIcon::Pointer, Some("Toggle playback stats\tTab"));
+            c.fill(badge, 6.0, if self.player_stats_open { C(0x282828, 1.0) } else if bhov { C(0x222222, 1.0) } else { C(0x1a1a1a, 1.0) });
+            c.ring(badge.grow(-0.5), 5.5, wa(if self.player_stats_open { 0.28 } else { 0.10 }), 1.0);
+            c.text(&badge_txt, badge, 11.0, true, Al::C, if self.player_stats_open { WHITE } else { SUB });
+        }
 
         if self.mixer_open {
-            self.draw_mixer_popup(c, area.right() - 16.0, bar_y - 4.0, parts_present, part_gains, &part_names, &part_codecs);
+            self.draw_mixer_popup(c, dock_x + dock_w, bar_y - 4.0, parts_present, part_gains, &part_names, &part_codecs);
         }
     }
 
@@ -3202,6 +3470,10 @@ impl UiState {
                     pl.sync_audio(None);
                 }
             }
+            Action::VolumeSlider => {
+                let v = ((frac as f32) * 100.0).round() / 100.0;
+                self.set_player_volume(v, false);
+            }
             Action::MasterGainSlider => {
                 if let Some(ref mut pl) = self.player {
                     let g = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
@@ -3441,6 +3713,15 @@ impl UiState {
                 else if self.fullscreen { self.execute(Action::ToggleFullscreen, canvas); }
                 else if self.page != Page::Library { self.execute(Action::Page(Page::Library), canvas); }
             }
+            WKey::Named(NamedKey::Tab) if matches!(self.page, Page::Viewer | Page::Editor) => {
+                self.execute(Action::ToggleStats, canvas);
+            }
+            WKey::Named(NamedKey::Backspace) if matches!(self.page, Page::Viewer | Page::Editor) => {
+                if let Some(ref mut pl) = self.player {
+                    pl.set_speed(1.0);
+                    self.show_osd("Speed 1×");
+                }
+            }
             WKey::Named(NamedKey::Space) if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::PlayPause, canvas),
             WKey::Named(NamedKey::ArrowLeft) if matches!(self.page, Page::Viewer | Page::Editor) => {
                 if shift {
@@ -3618,9 +3899,22 @@ impl UiState {
                         self.execute(Action::SetTrimEndHere, canvas);
                     }
                 }
+                // Haruna/mpv-style Viewer speed & volume & screenshot & stats shortcuts
+                (false, "[") if self.page == Page::Viewer => self.step_player_speed(-1),
+                (false, "]") if self.page == Page::Viewer => self.step_player_speed(1),
+                (false, "+") | (false, "=") if self.page == Page::Viewer => {
+                    let cur = self.player.as_ref().map_or(self.settings.volume as f32 / 100.0, |p| p.volume);
+                    self.set_player_volume(cur + 0.05, true);
+                }
+                (false, "-") if self.page == Page::Viewer => {
+                    let cur = self.player.as_ref().map_or(self.settings.volume as f32 / 100.0, |p| p.volume);
+                    self.set_player_volume(cur - 0.05, true);
+                }
+                (false, "s") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::Screenshot, canvas),
+                (false, "i") if shift && self.page == Page::Viewer => self.execute(Action::ToggleStats, canvas),
+                (false, "b") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::ToggleLoopSelection, canvas),
                 (false, "p") if self.page == Page::Editor => self.execute(Action::PreviewTrim, canvas),
                 (false, "r") if self.page == Page::Editor => self.execute(Action::ResetTrim, canvas),
-                (false, "b") if self.page == Page::Editor => self.execute(Action::ToggleLoopSelection, canvas),
                 (false, "m") if matches!(self.page, Page::Viewer | Page::Editor) => self.execute(Action::ToggleMute, canvas),
                 // Timeline zoom (+ / - / \)
                 (false, "+") | (false, "=") if self.page == Page::Editor => self.execute(Action::ZoomTimeline(1.5), canvas),
@@ -3718,6 +4012,20 @@ impl GlPresenter {
         unsafe { media::oc_gl_upload_ui(self.ptr, data.as_ptr(), canvas.pm.width(), canvas.pm.height()) };
     }
 
+    fn upload_ui_region(&self, canvas: &Canvas, y_start: u32, y_h: u32) {
+        let data = canvas.pm.data();
+        unsafe {
+            media::oc_gl_upload_ui_region(
+                self.ptr,
+                data.as_ptr(),
+                canvas.pm.width(),
+                canvas.pm.height(),
+                y_start,
+                y_h,
+            );
+        }
+    }
+
     fn clear_video(&self) {
         unsafe { media::oc_gl_clear_video(self.ptr) };
     }
@@ -3755,7 +4063,13 @@ struct UiApp {
     surf_size: (u32, u32),
     canvas: Canvas,
     dirty: bool,
+    bar_only_dirty: bool,
+    video_dirty: bool,
     last_redraw: Instant,
+    last_ui_draw: Instant,
+    fps_frames: u32,
+    fps_tick: Instant,
+    cursor_hidden: bool,
 }
 
 impl ApplicationHandler for UiApp {
@@ -3844,18 +4158,21 @@ impl ApplicationHandler for UiApp {
                     if let Some(ref gl) = self.gl {
                         gl.resize(self.state.phys_w, self.state.phys_h);
                     }
+                    self.dirty = true;
                     w.request_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.state.os_scale = scale_factor as f32;
                 self.state.scale_dirty = true;
+                self.dirty = true;
                 if let Some(ref w) = self.window { w.request_redraw(); }
             }
             WindowEvent::Focused(focused) => {
                 self.state.window_focused = focused;
                 if focused {
                     self.state.poke_watcher();
+                    self.dirty = true;
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.state.mods = m.state(),
@@ -3864,6 +4181,7 @@ impl ApplicationHandler for UiApp {
                 if self.state.dragging.is_none() {
                     self.state.pressed = None;
                 }
+                self.dirty = true;
                 if let Some(ref w) = self.window {
                     w.set_cursor(CursorIcon::Default);
                     w.request_redraw();
@@ -3871,15 +4189,25 @@ impl ApplicationHandler for UiApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (mx, my) = (position.x as f32 / self.state.scale, position.y as f32 / self.state.scale);
+                let moved = (mx - self.state.mouse.0).abs() > 0.5 || (my - self.state.mouse.1).abs() > 0.5;
                 self.state.mouse = (mx, my);
+                if moved {
+                    let was_hidden = self.cursor_hidden;
+                    self.state.last_mouse_move = Instant::now();
+                    if was_hidden {
+                        self.cursor_hidden = false;
+                        if let Some(ref w) = self.window { w.set_cursor_visible(true); }
+                        self.dirty = true;
+                    }
+                }
                 if self.state.dragging.is_some() {
                     self.state.apply_drag(mx, my, &self.canvas);
                     self.dirty = true;
                 } else {
-                    // Only redraw on hover when the hovered hit target actually changed (saves 100% idle mouse CPU)
+                    // Only redraw on hover when the hovered hit target changed or moving across a video seekbar/timeline
                     let cur_hit = self.state.hits.iter().rposition(|h| h.rect.has(mx, my));
-                    let on_ed_tl = self.state.page == Page::Editor && self.state.track.has(mx, my);
-                    if cur_hit != self.state.last_hover_idx || on_ed_tl {
+                    let on_timeline = matches!(self.state.page, Page::Editor | Page::Viewer) && self.state.track.grow(4.0).has(mx, my);
+                    if cur_hit != self.state.last_hover_idx || on_timeline {
                         self.state.last_hover_idx = cur_hit;
                         self.dirty = true;
                     }
@@ -3935,7 +4263,20 @@ impl ApplicationHandler for UiApp {
                             }
                         }
                     }
-                    _ => {}
+                    Page::Viewer => {
+                        if dy.abs() > 0.1 {
+                            if self.state.mods.control_key() {
+                                self.state.execute(Action::StepFrame(if dy < 0.0 { 1 } else { -1 }), &self.canvas);
+                            } else if self.state.mods.shift_key() {
+                                self.state.execute(Action::StepSec(if dy < 0.0 { 5.0 } else { -5.0 }), &self.canvas);
+                            } else {
+                                // Haruna-style mouse wheel over video adjusts volume smoothly!
+                                let cur = self.state.player.as_ref().map_or(self.state.settings.volume as f32 / 100.0, |p| p.volume);
+                                let step = if dy < 0.0 { 0.05 } else { -0.05 };
+                                self.state.set_player_volume(cur + step, true);
+                            }
+                        }
+                    }
                 } }
                 self.dirty = true;
                 if let Some(ref w) = self.window { w.request_redraw(); }
@@ -3992,6 +4333,7 @@ impl ApplicationHandler for UiApp {
                             } else if matches!(
                                 act,
                                 Action::SeekBar
+                                    | Action::VolumeSlider
                                     | Action::DragTrimA
                                     | Action::DragTrimB
                                     | Action::DragTrimRegion
@@ -4007,7 +4349,7 @@ impl ApplicationHandler for UiApp {
                                     | Action::ScrollBarCompress
                                     | Action::ScrollBarEditorSide
                             ) {
-                                if matches!(act, Action::MasterGainSlider | Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
+                                if matches!(act, Action::VolumeSlider | Action::MasterGainSlider | Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
                                 } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress | Action::ScrollBarEditorSide) {
@@ -4046,7 +4388,7 @@ impl ApplicationHandler for UiApp {
                         }
                     } else {
                         if let Some(d) = self.state.dragging.take() {
-                            if matches!(d, Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
+                            if matches!(d, Action::VolumeSlider | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                 self.state.save_settings();
                             } else if matches!(d, Action::DragTrimA | Action::DragTrimB | Action::DragTrimRegion) {
                                 if (self.state.trim_a - self.state.drag_anchor_a).abs() > 0.002
@@ -4075,16 +4417,34 @@ impl ApplicationHandler for UiApp {
                             }
                         }
                     }
+                    self.dirty = true;
                     if let Some(ref w) = self.window { w.request_redraw(); }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.state.handle_key(&event, &self.canvas);
+                self.dirty = true;
                 if let Some(ref w) = self.window { w.request_redraw(); }
             }
             WindowEvent::RedrawRequested => {
+                let full_ui = self.dirty
+                    || self.state.scale_dirty
+                    || self.state.mo.busy
+                    || self.gl.is_none()
+                    || self.state.video_rect.is_none()
+                    || !matches!(self.state.page, Page::Viewer | Page::Editor)
+                    || self.state.player_osd.is_some()
+                    || self.state.player_stats_open
+                    || self.state.mixer_open
+                    || self.state.editor_shortcuts_open
+                    || (self.state.daemon_state == 2 && self.state.film_ms > 0);
+                let ui_needed = full_ui || self.bar_only_dirty;
+                let vid_needed = self.video_dirty;
                 self.dirty = false;
+                self.bar_only_dirty = false;
+                self.video_dirty = false;
                 self.last_redraw = Instant::now();
+
                 if self.state.scale_dirty {
                     self.state.scale_dirty = false;
                     let sc = self.state.effective_scale();
@@ -4094,16 +4454,25 @@ impl ApplicationHandler for UiApp {
                     self.state.mo.snap = true;
                     self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
                 }
-                self.state.draw(&mut self.canvas);
-                self.state.mo.snap = false;
-                if let Some(ref w) = self.window {
-                    w.set_cursor(self.state.cursor);
-                }
-                if let Some(fs) = self.state.need_fullscreen.take() {
+
+                if ui_needed {
+                    self.state.draw(&mut self.canvas);
+                    self.state.mo.snap = false;
+                    self.last_ui_draw = Instant::now();
                     if let Some(ref w) = self.window {
-                        w.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
+                        w.set_cursor(self.state.cursor);
+                    }
+                    if let Some(fs) = self.state.need_fullscreen.take() {
+                        if let Some(ref w) = self.window {
+                            w.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
+                            if !fs && self.cursor_hidden {
+                                self.cursor_hidden = false;
+                                w.set_cursor_visible(true);
+                            }
+                        }
                     }
                 }
+
                 if let Some(ref gl) = self.gl {
                     if let Some(ref win) = self.window {
                         let sz = win.inner_size();
@@ -4111,10 +4480,28 @@ impl ApplicationHandler for UiApp {
                             gl.resize(sz.width, sz.height);
                         }
                     }
-                    gl.upload_ui(&self.canvas);
+                    if ui_needed {
+                        if !full_ui && self.state.track.y > 40.0 {
+                            // Only upload the bottom seekbar/timeline/controls band (6-12x less PCIe traffic!)
+                            let y0 = ((self.state.track.y - 16.0).max(0.0) * self.state.scale).floor() as u32;
+                            let h_rem = self.canvas.pm.height().saturating_sub(y0);
+                            gl.upload_ui_region(&self.canvas, y0, h_rem);
+                        } else {
+                            gl.upload_ui(&self.canvas);
+                        }
+                    }
                     if let (Some((dst, rad)), Some(ref pl)) = (self.state.video_rect, &self.state.player) {
                         let has_vid = pl.upload_to_gl(gl.raw());
                         gl.present(has_vid, dst, rad, self.state.scale);
+                        if vid_needed {
+                            self.fps_frames += 1;
+                            let el = self.fps_tick.elapsed().as_secs_f32();
+                            if el >= 0.5 {
+                                self.state.present_fps = self.fps_frames as f32 / el;
+                                self.fps_frames = 0;
+                                self.fps_tick = Instant::now();
+                            }
+                        }
                     } else {
                         gl.clear_video();
                         gl.present(false, R::default(), 0.0, 1.0);
@@ -4138,7 +4525,9 @@ impl ApplicationHandler for UiApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let mut redraw = self.dirty || self.state.poll_worker();
+        if self.state.poll_worker() {
+            self.dirty = true;
+        }
         if self.state.last_ipc.elapsed() >= Duration::from_millis(750) {
             self.state.poll_daemon();
         }
@@ -4149,22 +4538,58 @@ impl ApplicationHandler for UiApp {
             video_playing = pl.playing;
             video_seeking = pl.is_seeking();
             video_fps = pl.fps.max(1.0);
-            if pl.tick() {
-                redraw = true;
+            let (pos_changed, frame_changed) = pl.tick_detail();
+            if frame_changed {
+                self.video_dirty = true;
+                // When paused/scrubbing/stepping or using softbuffer fallback, keep UI timecode/canvas in sync immediately
+                if !video_playing || !self.state.gpu_video {
+                    self.dirty = true;
+                }
+            }
+            // Throttle passive playhead/timecode UI redraws to ~30Hz while video presents at full native 60-240Hz!
+            if pos_changed && self.last_ui_draw.elapsed() >= Duration::from_millis(33) {
+                self.bar_only_dirty = true;
+            }
+            if pl.poll_hover_preview() {
+                self.dirty = true;
+            }
+        }
+        // Fullscreen auto-hide controls & mouse cursor after 2.2s idle while playing (Haruna cinema mode)
+        if self.state.fullscreen && self.state.page == Page::Viewer {
+            let want_hide = !self.state.fullscreen_hud_visible(video_playing);
+            if want_hide != self.cursor_hidden {
+                self.cursor_hidden = want_hide;
+                if let Some(ref w) = self.window {
+                    w.set_cursor_visible(!want_hide);
+                }
+                self.dirty = true;
+            }
+        } else if self.cursor_hidden {
+            self.cursor_hidden = false;
+            if let Some(ref w) = self.window {
+                w.set_cursor_visible(true);
             }
         }
         if self.state.mo.busy || self.state.scale_dirty {
-            redraw = true;
+            self.dirty = true;
         }
-        let min_gap_us = if video_playing || video_seeking { 1_000 } else { 4_000 };
-        if redraw && self.last_redraw.elapsed() >= Duration::from_micros(min_gap_us) {
+        // Keep transient OSD pill alive until it finishes fading out
+        if let Some((_, at)) = self.state.player_osd {
+            if at.elapsed() >= Duration::from_millis(900) {
+                self.dirty = true;
+            }
+        }
+
+        let want_redraw = self.dirty || self.bar_only_dirty || self.video_dirty;
+        let min_gap_us = if self.video_dirty || video_seeking { 1_000 } else { 4_000 };
+        if want_redraw && self.last_redraw.elapsed() >= Duration::from_micros(min_gap_us) {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
         let wait_ms = if video_playing {
             (1000.0 / (video_fps * 2.0)).clamp(1.0, 4.0) as u64
         } else if video_seeking {
             2
-        } else if self.dirty || self.state.mo.busy || self.state.dragging.is_some() {
+        } else if want_redraw || self.state.mo.busy || self.state.dragging.is_some() {
             4
         } else {
             100
@@ -4185,7 +4610,13 @@ pub fn run(updated: bool) {
         surf_size: (0, 0),
         canvas: Canvas::new(WIN.0 as u32, WIN.1 as u32, 1.0),
         dirty: true,
+        bar_only_dirty: false,
+        video_dirty: false,
         last_redraw: Instant::now() - Duration::from_secs(1),
+        last_ui_draw: Instant::now() - Duration::from_secs(1),
+        fps_frames: 0,
+        fps_tick: Instant::now(),
+        cursor_hidden: false,
     };
     let _ = event_loop.run_app(&mut app);
 }
@@ -5059,6 +5490,128 @@ mod tests {
         st.draw(&mut draw_c);
 
         st.player = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn haruna_player_cache_hover_preview_screenshot_hdr_and_viewer_layout() {
+        let dir = std::env::temp_dir().join(format!("quantize-haruna-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("haruna_test.mp4");
+        make_test_mp4(&clip, 6, 30);
+
+        let mut pl = Player::open(&clip, 0.75).expect("Player::open failed");
+        pl.set_playing(false);
+
+        // 1. Seek to 2.0s, step forward 6 frames, then step backward 6 frames:
+        //    backward steps MUST hit the LRU frame cache in 0ms (cache_hits > 0)!
+        pl.seek(2.0);
+        wait_seek_land(&mut pl, 1500);
+        for _ in 0..6 {
+            pl.step_frame(1);
+            wait_seek_land(&mut pl, 1500);
+        }
+        let hits_before = pl.stats().cache_hits;
+        let t_back = Instant::now();
+        for _ in 0..5 {
+            pl.step_frame(-1);
+            assert!(!pl.is_seeking(), "cached -1f step should complete synchronously in 0ms");
+        }
+        let back_ms = t_back.elapsed().as_secs_f64() * 1000.0;
+        let st_after = pl.stats();
+        assert!(st_after.cache_hits >= hits_before + 5, "expected >=5 cache hits on -1f stepping, got {}", st_after.cache_hits - hits_before);
+        assert!(back_ms < 50.0, "5 cached -1f steps should take <50ms, took {back_ms:.2}ms");
+
+        // 2. Pitch-preserving speed control (0.25x..4.0x)
+        for sp in [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
+            pl.set_speed(sp);
+            assert!((pl.speed - sp).abs() < 0.01);
+        }
+
+        // 3. Dedicated background hover-scrub preview thumbnail decoder
+        pl.request_hover_preview(3.5);
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < deadline {
+            if pl.poll_hover_preview() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_, thumb) = pl.hover_thumb.as_ref().expect("hover preview thumbnail did not decode");
+        assert!(thumb.w > 0 && thumb.h > 0 && thumb.px.len() == (thumb.w * thumb.h * 4) as usize);
+
+        // 4. Native-resolution PNG screenshot capture
+        let shot_path = pl.save_screenshot(&dir).expect("save_screenshot failed");
+        assert!(shot_path.exists());
+        let shot_meta = std::fs::metadata(&shot_path).unwrap();
+        assert!(shot_meta.len() > 200, "screenshot PNG unexpectedly tiny: {} bytes", shot_meta.len());
+        drop(pl);
+
+        // 5. Native 10-bit HEVC HDR10 (PQ BT.2020) detection & decoding
+        let hdr_clip = dir.join("hdr10_test.mp4");
+        let hdr_st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1",
+                "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+                "-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error",
+                "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+            ])
+            .arg(&hdr_clip)
+            .status();
+        if hdr_st.is_ok_and(|s| s.success()) {
+            let mut hpl = Player::open(&hdr_clip, 0.0).expect("HDR10 Player::open failed");
+            hpl.set_playing(false);
+            hpl.seek(0.2);
+            wait_seek_land(&mut hpl, 1500);
+            let hs = hpl.stats();
+            assert_eq!(hs.color_space, "BT.2020", "expected BT.2020 color space");
+            assert_eq!(hs.transfer, "HDR10 (PQ)", "expected HDR10 PQ transfer");
+            let mut view: media::OcVFrameView = unsafe { std::mem::zeroed() };
+            assert!(hpl.frame_view_for_test(&mut view));
+            assert!(view.fmt == 3 || view.fmt == 4, "expected native 10-bit P010/YUV420P10 format (3 or 4), got {}", view.fmt);
+            drop(hpl);
+        }
+
+        // 6. Viewer layout non-overlap check across all window sizes (windowed + fullscreen + stats + OSD + hover preview)
+        let mut ui = UiState::new(false, true);
+        ui.settings = Settings { unread: true, folder: dir.clone(), ..Default::default() };
+        ui.open_clip(clip.clone(), false);
+        ui.player.as_mut().unwrap().set_playing(false);
+        ui.player_stats_open = true;
+        ui.show_osd("Volume 80%");
+
+        for (w, h, k) in [(880, 560, 1.0), (1120, 683, 1.0), (1280, 773, 1.0), (3440, 1440, 1.5)] {
+            let mut c = Canvas::new(w, h, k);
+            ui.resize(w, h, k);
+            for fs in [false, true] {
+                ui.fullscreen = fs;
+                ui.draw(&mut c);
+                let main = ui.main_area();
+                let what = format!("Viewer {w}x{h} fs={fs}");
+                let btns: Vec<(&Action, R)> = ui
+                    .hits
+                    .iter()
+                    .filter(|h| {
+                        h.rect.x > 0.0
+                            && h.rect.h > 0.0
+                            && !matches!(h.action, Action::VideoSurfaceClick | Action::SeekBar | Action::Nop)
+                    })
+                    .map(|h| (&h.action, h.rect))
+                    .collect();
+                for (i, (act_a, a)) in btns.iter().enumerate() {
+                    assert!(a.x >= main.x - 1.0 && a.right() <= main.right() + 1.0, "{what}: {act_a:?} {a:?} outside {main:?}");
+                    assert!(a.y >= main.y - 48.0 && a.bottom() <= main.bottom() + 1.0, "{what}: {act_a:?} {a:?} vertically outside {main:?}");
+                    for (act_b, b) in &btns[..i] {
+                        let apart = a.right() <= b.x + 0.5 || b.right() <= a.x + 0.5 || a.bottom() <= b.y + 0.5 || b.bottom() <= a.y + 0.5;
+                        assert!(apart, "{what}: {act_a:?} {a:?} overlaps {act_b:?} {b:?}");
+                    }
+                }
+            }
+        }
+
+        ui.player = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

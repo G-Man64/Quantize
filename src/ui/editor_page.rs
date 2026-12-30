@@ -326,6 +326,7 @@ impl UiState {
             c.image(&img, dst, 8.0);
         }
         let _ = self.hit(vid, Action::PlayPause);
+        self.draw_player_overlays(c, vid);
 
         // Live preview HUD badge (shown during active scrubbing/trim dragging or non-1x speed)
         let drag_hud: Option<(String, C)> = match self.dragging {
@@ -728,17 +729,12 @@ impl UiState {
             c.line(bx_raw.clamp(full_track.x, full_track.right()), ruler.y + 12.0, bx_raw.clamp(full_track.x, full_track.right()), body.y, C(tab_col.0, 0.8), 2.0);
         }
 
-        // Hover ghost cursor + live timestamp readout on timeline (when hovering without dragging)
+        // Hover ghost cursor + Haruna-style floating live thumbnail preview on timeline
         if track_hov && self.dragging.is_none() && self.mouse.0 >= full_track.x && self.mouse.0 <= full_track.right() {
             let hx = self.mouse.0;
             let ht = self.editor_x_to_time(full_track, hx, dur);
             c.line(hx, ruler.bottom(), hx, body.bottom(), wa(0.32), 1.0);
-            let htxt = clock_precise(ht);
-            let htw = c.measure(&htxt, 10.5, true) + 14.0;
-            let hbox = r((hx - htw * 0.5).clamp(full_track.x, full_track.right() - htw), ruler.y - 22.0, htw, 20.0);
-            c.fill(hbox, 5.0, C(0x1a1a1a, 0.96));
-            c.ring(hbox.grow(-0.5), 4.5, wa(0.22), 1.0);
-            c.text(&htxt, hbox, 10.5, true, Al::C, TEXT);
+            self.draw_hover_preview(c, full_track, hx, ruler.y, ht);
         }
 
         // Zoom minimap / pan bar below timeline (active when zoomed > 1x)
@@ -889,6 +885,8 @@ impl UiState {
             ("+ / - / Wheel", "Zoom timeline in / out (\\ to reset)"),
             ("Shift + Drag", "Precision fine-drag trim handle"),
             ("Ctrl + Z / Shift+Z", "Undo / redo trim edit"),
+            ("S", "Save native-res PNG screenshot"),
+            ("Tab", "Toggle playback & sync stats"),
             ("Ctrl + S", "Save trimmed copy"),
         ];
         let pw = 372.0;

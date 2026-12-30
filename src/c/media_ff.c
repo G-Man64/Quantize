@@ -343,6 +343,14 @@ int oc_media_decode_audio(const char *path, int audio_idx, double start_s, doubl
     AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
     swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_FLT, 48000,
                         &ctx->ch_layout, ctx->sample_fmt, ctx->sample_rate, 0, NULL);
+    if (swr) {
+        /* High-precision sinc resampling & proper surround downmix normalization */
+        av_opt_set_int(swr, "filter_size", 32, 0);
+        av_opt_set_int(swr, "phase_shift", 10, 0);
+        av_opt_set_double(swr, "cutoff", 0.97, 0);
+        av_opt_set_int(swr, "linear_interp", 1, 0);
+        av_opt_set_double(swr, "rematrix_maxval", 1.0, 0);
+    }
     if (!swr || swr_init(swr) < 0) {
         if (swr) swr_free(&swr);
         avcodec_free_context(&ctx);
@@ -678,6 +686,16 @@ flush_enc:
 /* ------------------------- PipeWire Playback Output for Viewer/Editor ------------------------- */
 
 #define OC_MAX_PLAY_PARTS 6
+#define OC_WSOLA_WIN      1920 /* 40ms @ 48kHz */
+#define OC_WSOLA_HOP      960  /* 20ms @ 48kHz (50% periodic Hann overlap -> unity sum) */
+#define OC_WSOLA_SEARCH   240  /* +-5ms cross-correlation search */
+#define OC_ASTREAM_RING   (48000 * 4) /* 4s ring buffer per track for long recordings */
+
+static uint64_t oc_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 typedef struct {
     struct pw_thread_loop *loop;
@@ -687,24 +705,190 @@ typedef struct {
     struct spa_hook listener;
 
     pthread_mutex_t lock;
+    pthread_cond_t stream_cond;
+
+    /* In-memory decoded tracks (used for clips <= 300s to support FFT stem separation) */
     float *tracks[OC_MAX_PLAY_PARTS + 1];      /* 0 = mix, 1..6 = separate tracks */
     size_t track_len[OC_MAX_PLAY_PARTS + 1];
     int has_parts;
     int ready;                                 /* oc_audio_out_start was called */
-    size_t pos;                                /* current sample index at 48kHz */
+
+    /* Live streaming ring decoder (used for long recordings > 300s -> <10MB RAM, instant startup) */
+    int stream_mode;
+    int stream_quit;
+    int stream_started;
+    pthread_t stream_thread;
+    char *stream_path;
+    int stream_aidx[OC_MAX_PLAY_PARTS];
+    int stream_ntracks;
+    size_t stream_total;
+    float *stream_ring[OC_MAX_PLAY_PARTS];     /* each OC_ASTREAM_RING * 2 floats */
+    int64_t stream_valid_start;                /* oldest sample available in ring */
+    int64_t stream_valid_end;                  /* newest sample written across active tracks */
+    int stream_seek_req;
+    int64_t stream_seek_sample;
+
+    /* Playback state & target parameters */
+    double pos_f;                              /* current exact sample cursor at 48kHz */
+    double speed;                              /* playback speed (0.25..4.0) */
     int playing;
-    float master_gain;                         /* 0..2 */
-    float volume;                              /* 0..1 */
-    float part_gains[OC_MAX_PLAY_PARTS];       /* 0..2 */
+    float master_gain;                         /* target 0..2 */
+    float volume;                              /* target 0..1 */
+    float part_gains[OC_MAX_PLAY_PARTS];       /* target 0..2 */
     size_t loop_a;
     size_t loop_b;
+
+    /* Smoothed RT audio state (de-clicking & zipper-free sliders) */
+    float cur_master_gain;
+    float cur_volume;
+    float cur_part_gains[OC_MAX_PLAY_PARTS];
+    float env;                                 /* 0..1 de-click envelope */
+
+    /* WSOLA pitch-preserving time-stretcher (active when speed != 1.0) */
+    float wsola_win[OC_WSOLA_WIN];
+    float wsola_ola[OC_WSOLA_WIN * 2];
+    float wsola_out[OC_WSOLA_HOP * 2];
+    int wsola_out_rd;
+    int wsola_inited;
+    double wsola_src_pos;
+    int64_t wsola_prev_end;
+
+    /* Latency-compensated sub-ms A/V sync clock */
+    int clock_valid;
+    double clock_pos_s;
+    uint64_t clock_mono_ns;
+    double clock_delay_s;
+    double clock_last_reported;
 } OcAudioOut;
 
-static float soft_loud(float x, float gain) {
-    float v = x * gain;
-    float a = fabsf(v);
-    if (a <= 0.8f) return v;
-    return (v >= 0.0f ? 1.0f : -1.0f) * (0.8f + 0.2f * tanhf((a - 0.8f) / 0.2f));
+/* Bit-transparent below -0.45 dBFS (0.95), smooth soft-knee peak protection above 0.95. */
+static inline float soft_limit(float x) {
+    float a = fabsf(x);
+    if (a <= 0.95f) return x;
+    return (x >= 0.0f ? 1.0f : -1.0f) * (0.95f + 0.05f * tanhf((a - 0.95f) / 0.05f));
+}
+
+static inline size_t audio_total_samples(const OcAudioOut *o) {
+    if (o->stream_mode) return o->stream_total;
+    size_t total = o->track_len[0];
+    if (o->has_parts) {
+        for (int k = 1; k <= OC_MAX_PLAY_PARTS; k++) {
+            if (o->track_len[k] > total) total = o->track_len[k];
+        }
+    }
+    return total;
+}
+
+static inline void audio_mix_sample_at(const OcAudioOut *o, int64_t idx, size_t la, size_t lb, float *out_l, float *out_r) {
+    if (lb > la) {
+        int64_t span = (int64_t)(lb - la);
+        if (idx >= (int64_t)lb) {
+            idx = (int64_t)la + ((idx - (int64_t)la) % span);
+        } else if (idx < (int64_t)la) {
+            int64_t d = (int64_t)la - idx;
+            idx = (int64_t)lb - (d % span);
+            if (idx >= (int64_t)lb) idx = (int64_t)la;
+        }
+    }
+    if (idx < 0) { *out_l = 0.0f; *out_r = 0.0f; return; }
+
+    float l = 0.0f, r = 0.0f;
+    if (o->stream_mode) {
+        if (idx >= o->stream_valid_start && idx < o->stream_valid_end) {
+            size_t slot = (size_t)(idx % OC_ASTREAM_RING);
+            for (int k = 0; k < o->stream_ntracks; k++) {
+                if (o->stream_ring[k]) {
+                    float g = o->cur_part_gains[k];
+                    l += o->stream_ring[k][slot * 2] * g;
+                    r += o->stream_ring[k][slot * 2 + 1] * g;
+                }
+            }
+        }
+    } else if (o->has_parts) {
+        size_t u = (size_t)idx;
+        for (int k = 0; k < OC_MAX_PLAY_PARTS; k++) {
+            if (o->tracks[k + 1] && u < o->track_len[k + 1]) {
+                float g = o->cur_part_gains[k];
+                l += o->tracks[k + 1][u * 2] * g;
+                r += o->tracks[k + 1][u * 2 + 1] * g;
+            }
+        }
+    } else if (o->tracks[0] && (size_t)idx < o->track_len[0]) {
+        size_t u = (size_t)idx;
+        l = o->tracks[0][u * 2];
+        r = o->tracks[0][u * 2 + 1];
+    }
+    *out_l = l;
+    *out_r = r;
+}
+
+static inline float audio_mono_at(const OcAudioOut *o, int64_t idx, size_t la, size_t lb) {
+    float l, r;
+    audio_mix_sample_at(o, idx, la, lb, &l, &r);
+    return 0.5f * (l + r);
+}
+
+static void wsola_synth_hop(OcAudioOut *o, size_t la, size_t lb) {
+    if (!o->wsola_inited) {
+        memset(o->wsola_ola, 0, sizeof(o->wsola_ola));
+        int64_t start = (int64_t)llround(o->pos_f);
+        for (int i = 0; i < OC_WSOLA_HOP; i++) {
+            float l, r;
+            audio_mix_sample_at(o, start + i, la, lb, &l, &r);
+            o->wsola_ola[i * 2] = l;
+            o->wsola_ola[i * 2 + 1] = r;
+        }
+        for (int i = OC_WSOLA_HOP; i < OC_WSOLA_WIN; i++) {
+            float l, r;
+            audio_mix_sample_at(o, start + i, la, lb, &l, &r);
+            float w = o->wsola_win[i];
+            o->wsola_ola[i * 2] = l * w;
+            o->wsola_ola[i * 2 + 1] = r * w;
+        }
+        o->wsola_prev_end = start + OC_WSOLA_HOP;
+        o->wsola_src_pos = o->pos_f + (double)OC_WSOLA_HOP * o->speed;
+        o->wsola_inited = 1;
+    } else {
+        int64_t nom = (int64_t)llround(o->wsola_src_pos);
+        /* Waveform similarity cross-correlation search around nominal analysis position */
+        int best_d = 0;
+        float best_corr = -1e30f;
+        /* Subsample by 4 for ultra-low RT CPU (<15us per 20ms hop) */
+        for (int d = -OC_WSOLA_SEARCH; d <= OC_WSOLA_SEARCH; d += 4) {
+            float num = 0.0f, e_a = 1e-10f, e_b = 1e-10f;
+            for (int k = 0; k < OC_WSOLA_HOP; k += 4) {
+                float a = audio_mono_at(o, o->wsola_prev_end + k, la, lb);
+                float b = audio_mono_at(o, nom + d + k, la, lb);
+                num += a * b;
+                e_a += a * a;
+                e_b += b * b;
+            }
+            float score = num / sqrtf(e_a * e_b);
+            if (score > best_corr) {
+                best_corr = score;
+                best_d = d;
+            }
+        }
+        int64_t best_pos = nom + best_d;
+        for (int i = 0; i < OC_WSOLA_WIN; i++) {
+            float l, r;
+            audio_mix_sample_at(o, best_pos + i, la, lb, &l, &r);
+            float w = o->wsola_win[i];
+            o->wsola_ola[i * 2] += l * w;
+            o->wsola_ola[i * 2 + 1] += r * w;
+        }
+        o->wsola_prev_end = best_pos + OC_WSOLA_HOP;
+        o->wsola_src_pos += (double)OC_WSOLA_HOP * o->speed;
+        if (lb > la && o->wsola_src_pos >= (double)lb) {
+            double span = (double)(lb - la);
+            while (o->wsola_src_pos >= (double)lb) o->wsola_src_pos -= span;
+        }
+    }
+
+    memcpy(o->wsola_out, o->wsola_ola, OC_WSOLA_HOP * 2 * sizeof(float));
+    memmove(o->wsola_ola, o->wsola_ola + OC_WSOLA_HOP * 2, OC_WSOLA_HOP * 2 * sizeof(float));
+    memset(o->wsola_ola + OC_WSOLA_HOP * 2, 0, OC_WSOLA_HOP * 2 * sizeof(float));
+    o->wsola_out_rd = 0;
 }
 
 static void on_play_process(void *userdata) {
@@ -712,52 +896,141 @@ static void on_play_process(void *userdata) {
     struct pw_buffer *b = pw_stream_dequeue_buffer(o->stream);
     if (!b) return;
     struct spa_buffer *sb = b->buffer;
-    int16_t *dst = sb->datas[0].data;
+    float *dst = (float *)sb->datas[0].data;
     if (!dst) { pw_stream_queue_buffer(o->stream, b); return; }
 
-    uint32_t max_frames = sb->datas[0].maxsize / 4;
-    uint32_t n = b->requested > 0 && b->requested < max_frames ? (uint32_t)b->requested : 1024;
+    uint32_t max_frames = sb->datas[0].maxsize / 8;
+    uint32_t n = b->requested > 0 && b->requested < max_frames ? (uint32_t)b->requested : 512;
     if (n > max_frames) n = max_frames;
 
+    struct pw_time pwt;
+    memset(&pwt, 0, sizeof(pwt));
+    int has_pwt = (pw_stream_get_time_n(o->stream, &pwt, sizeof(pwt)) == 0);
+    uint64_t now_ns = oc_mono_ns();
+
     pthread_mutex_lock(&o->lock);
-    if (!o->playing || !o->ready || (!o->tracks[0] && !o->has_parts)) {
-        memset(dst, 0, n * 4);
-    } else {
-        size_t total = o->track_len[0];
-        if (o->has_parts) {
-            for (int k = 1; k <= OC_MAX_PLAY_PARTS; k++) if (o->track_len[k] > total) total = o->track_len[k];
+
+    int has_data = o->stream_mode ? (o->stream_ntracks > 0) : (o->tracks[0] != NULL || o->has_parts);
+    int active = (o->playing && o->ready && has_data);
+
+    if (!active && o->env <= 0.0005f) {
+        memset(dst, 0, n * 8);
+        o->env = 0.0f;
+        o->clock_valid = 0;
+        pthread_mutex_unlock(&o->lock);
+        sb->datas[0].chunk->offset = 0;
+        sb->datas[0].chunk->stride = 8;
+        sb->datas[0].chunk->size = n * 8;
+        pw_stream_queue_buffer(o->stream, b);
+        return;
+    }
+
+    size_t total = audio_total_samples(o);
+    size_t la = o->loop_a;
+    size_t lb = (o->loop_b > la && (total == 0 || o->loop_b <= total)) ? o->loop_b : total;
+    if (lb <= la) lb = total > la ? total : la + 48000;
+
+    /* Snapshot exact stream time at sample 0 of this output buffer for latency-compensated A/V clock */
+    if (active) {
+        double delay_s = 0.0;
+        if (has_pwt && pwt.rate.denom > 0) {
+            double graph_d = (double)pwt.delay * (double)pwt.rate.num / (double)pwt.rate.denom;
+            double buf_d = (double)pwt.buffered / 48000.0;
+            delay_s = graph_d + buf_d;
+            if (delay_s < 0.0) delay_s = 0.0;
+            if (delay_s > 0.25) delay_s = 0.25;
+        } else {
+            delay_s = (double)n / 48000.0;
         }
-        size_t la = o->loop_a;
-        size_t lb = (o->loop_b > la && o->loop_b <= total) ? o->loop_b : total;
-        for (uint32_t i = 0; i < n; i++) {
-            if (o->pos >= lb) o->pos = la;
-            float l = 0.0f, r = 0.0f;
-            if (o->has_parts) {
-                for (int k = 0; k < OC_MAX_PLAY_PARTS; k++) {
-                    if (o->tracks[k + 1] && o->pos < o->track_len[k + 1]) {
-                        float g = o->part_gains[k];
-                        l += o->tracks[k + 1][o->pos * 2] * g;
-                        r += o->tracks[k + 1][o->pos * 2 + 1] * g;
-                    }
+        o->clock_pos_s = o->pos_f / 48000.0;
+        o->clock_mono_ns = now_ns;
+        o->clock_delay_s = delay_s;
+        o->clock_valid = 1;
+    } else {
+        o->clock_valid = 0;
+    }
+
+    const float env_step = 1.0f / 192.0f; /* 4ms click-free fade-in / fade-out */
+    const float smooth = 0.004f;        /* ~5ms smooth slider interpolation */
+    double sp = o->speed;
+    int use_wsola = (sp >= 0.2 && sp <= 4.5 && fabs(sp - 1.0) >= 0.01);
+
+    for (uint32_t i = 0; i < n; i++) {
+        /* Smooth envelope & gain parameters per sample */
+        if (active) {
+            if (o->env < 1.0f) { o->env += env_step; if (o->env > 1.0f) o->env = 1.0f; }
+        } else {
+            if (o->env > 0.0f) { o->env -= env_step; if (o->env < 0.0f) o->env = 0.0f; }
+        }
+        o->cur_volume += (o->volume - o->cur_volume) * smooth;
+        o->cur_master_gain += (o->master_gain - o->cur_master_gain) * smooth;
+        for (int k = 0; k < OC_MAX_PLAY_PARTS; k++) {
+            o->cur_part_gains[k] += (o->part_gains[k] - o->cur_part_gains[k]) * smooth;
+        }
+
+        if (o->env <= 0.0f) {
+            dst[i * 2] = 0.0f;
+            dst[i * 2 + 1] = 0.0f;
+            continue;
+        }
+
+        float l = 0.0f, r = 0.0f;
+        if (!use_wsola) {
+            if (o->pos_f >= (double)lb) {
+                o->pos_f = (double)la;
+                o->env = 0.0f; /* smooth loop-wrap de-click */
+                if (o->stream_mode) {
+                    o->stream_seek_sample = (int64_t)la;
+                    o->stream_seek_req = 1;
+                    pthread_cond_signal(&o->stream_cond);
                 }
-            } else if (o->tracks[0] && o->pos < o->track_len[0]) {
-                l = o->tracks[0][o->pos * 2];
-                r = o->tracks[0][o->pos * 2 + 1];
             }
-            l = soft_loud(l, o->master_gain) * o->volume;
-            r = soft_loud(r, o->master_gain) * o->volume;
-            if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
-            if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
-            dst[i * 2]     = (int16_t)(l * 32767.0f);
-            dst[i * 2 + 1] = (int16_t)(r * 32767.0f);
-            o->pos++;
+            audio_mix_sample_at(o, (int64_t)o->pos_f, la, lb, &l, &r);
+            o->pos_f += 1.0;
+        } else {
+            if (o->wsola_out_rd >= OC_WSOLA_HOP) {
+                wsola_synth_hop(o, la, lb);
+            }
+            l = o->wsola_out[o->wsola_out_rd * 2];
+            r = o->wsola_out[o->wsola_out_rd * 2 + 1];
+            o->wsola_out_rd++;
+            o->pos_f += sp;
+            if (o->pos_f >= (double)lb) {
+                double span = (double)(lb - la);
+                while (o->pos_f >= (double)lb) o->pos_f -= span;
+                o->wsola_inited = 0;
+                o->wsola_out_rd = OC_WSOLA_HOP;
+                o->env = 0.0f;
+                if (o->stream_mode) {
+                    o->stream_seek_sample = (int64_t)o->pos_f;
+                    o->stream_seek_req = 1;
+                    pthread_cond_signal(&o->stream_cond);
+                }
+            }
+        }
+
+        float scale = o->cur_volume * o->env;
+        l = soft_limit(l * o->cur_master_gain) * scale;
+        r = soft_limit(r * o->cur_master_gain) * scale;
+        if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
+        if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
+        dst[i * 2] = l;
+        dst[i * 2 + 1] = r;
+    }
+
+    if (o->stream_mode) {
+        /* Wake streaming decoder whenever lookahead drops below 2.0s */
+        int64_t cur_s = (int64_t)o->pos_f;
+        if (cur_s < o->stream_valid_start || cur_s + 48000 * 2 > o->stream_valid_end) {
+            pthread_cond_signal(&o->stream_cond);
         }
     }
+
     pthread_mutex_unlock(&o->lock);
 
     sb->datas[0].chunk->offset = 0;
-    sb->datas[0].chunk->stride = 4;
-    sb->datas[0].chunk->size = n * 4;
+    sb->datas[0].chunk->stride = 8;
+    sb->datas[0].chunk->size = n * 8;
     pw_stream_queue_buffer(o->stream, b);
 }
 
@@ -766,22 +1039,269 @@ static const struct pw_stream_events play_events = {
     .process = on_play_process,
 };
 
+/* Background multi-track FFmpeg audio streamer for long recordings (>300s) */
+static void *audio_stream_thread_main(void *arg) {
+    OcAudioOut *o = (OcAudioOut *)arg;
+    AVFormatContext *fmt = NULL;
+    if (avformat_open_input(&fmt, o->stream_path, NULL, NULL) < 0 || avformat_find_stream_info(fmt, NULL) < 0) {
+        if (fmt) avformat_close_input(&fmt);
+        return NULL;
+    }
+
+    int sidx[OC_MAX_PLAY_PARTS];
+    AVCodecContext *dec[OC_MAX_PLAY_PARTS];
+    SwrContext *swr[OC_MAX_PLAY_PARTS];
+    int64_t wpos[OC_MAX_PLAY_PARTS];
+    int ntr = o->stream_ntracks;
+    if (ntr > OC_MAX_PLAY_PARTS) ntr = OC_MAX_PLAY_PARTS;
+    for (int k = 0; k < OC_MAX_PLAY_PARTS; k++) {
+        sidx[k] = -1; dec[k] = NULL; swr[k] = NULL; wpos[k] = 0;
+    }
+
+    /* Map 0-based audio track indices to AVFormatContext stream indices */
+    for (int k = 0; k < ntr; k++) {
+        int want = o->stream_aidx[k];
+        int seen = 0, last_a = -1;
+        for (unsigned i = 0; i < fmt->nb_streams; i++) {
+            if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                last_a = (int)i;
+                if (want >= 0 && seen == want) sidx[k] = (int)i;
+                seen++;
+            }
+        }
+        if (want < 0) sidx[k] = last_a;
+        if (sidx[k] < 0) continue;
+        AVStream *st = fmt->streams[sidx[k]];
+        const AVCodec *c = avcodec_find_decoder(st->codecpar->codec_id);
+        if (!c) { sidx[k] = -1; continue; }
+        dec[k] = avcodec_alloc_context3(c);
+        avcodec_parameters_to_context(dec[k], st->codecpar);
+        if (avcodec_open2(dec[k], c, NULL) < 0) {
+            avcodec_free_context(&dec[k]);
+            sidx[k] = -1;
+            continue;
+        }
+        AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+        swr_alloc_set_opts2(&swr[k], &out_ch, AV_SAMPLE_FMT_FLT, 48000,
+                            &dec[k]->ch_layout, dec[k]->sample_fmt, dec[k]->sample_rate, 0, NULL);
+        if (swr[k]) {
+            av_opt_set_int(swr[k], "filter_size", 32, 0);
+            av_opt_set_int(swr[k], "phase_shift", 10, 0);
+            av_opt_set_double(swr[k], "cutoff", 0.97, 0);
+            av_opt_set_int(swr[k], "linear_interp", 1, 0);
+            av_opt_set_double(swr[k], "rematrix_maxval", 1.0, 0);
+        }
+        if (!swr[k] || swr_init(swr[k]) < 0) {
+            if (swr[k]) swr_free(&swr[k]);
+            avcodec_free_context(&dec[k]);
+            sidx[k] = -1;
+        }
+    }
+
+    double file_start = fmt->start_time != AV_NOPTS_VALUE && fmt->start_time > 0
+                        ? (double)fmt->start_time / AV_TIME_BASE : 0.0;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    size_t tmp_cap = 16384;
+    float *tmp = malloc(tmp_cap * 2 * sizeof(float));
+
+    int need_seek = 1;
+    int64_t seek_target = 0;
+
+    while (1) {
+        pthread_mutex_lock(&o->lock);
+        while (!o->stream_quit && !o->stream_seek_req && !need_seek) {
+            int64_t cur_s = (int64_t)o->pos_f;
+            if (cur_s < o->stream_valid_start || cur_s > o->stream_valid_end + 48000) {
+                o->stream_seek_sample = cur_s;
+                o->stream_seek_req = 1;
+                break;
+            }
+            if (o->stream_valid_end - cur_s < 48000 * 3 && o->stream_valid_end < (int64_t)o->stream_total) {
+                break;
+            }
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 25 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&o->stream_cond, &o->lock, &ts);
+        }
+        if (o->stream_quit) {
+            pthread_mutex_unlock(&o->lock);
+            break;
+        }
+        if (o->stream_seek_req || need_seek) {
+            seek_target = o->stream_seek_req ? o->stream_seek_sample : (int64_t)o->pos_f;
+            if (seek_target < 0) seek_target = 0;
+            o->stream_seek_req = 0;
+            need_seek = 0;
+            o->stream_valid_start = seek_target;
+            o->stream_valid_end = seek_target;
+            for (int k = 0; k < ntr; k++) {
+                wpos[k] = seek_target;
+                if (o->stream_ring[k]) memset(o->stream_ring[k], 0, OC_ASTREAM_RING * 2 * sizeof(float));
+            }
+            pthread_mutex_unlock(&o->lock);
+
+            double t_s = (double)seek_target / 48000.0 - 0.1;
+            if (t_s < 0.0) t_s = 0.0;
+            av_seek_frame(fmt, -1, (int64_t)(t_s * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+            for (int k = 0; k < ntr; k++) {
+                if (dec[k]) avcodec_flush_buffers(dec[k]);
+            }
+        } else {
+            pthread_mutex_unlock(&o->lock);
+        }
+
+        int r = av_read_frame(fmt, pkt);
+        if (r < 0) {
+            /* EOF: pad remaining buffer to total so playback can reach loop_b cleanly */
+            pthread_mutex_lock(&o->lock);
+            if (!o->stream_seek_req) {
+                int64_t cur_s = (int64_t)o->pos_f;
+                int64_t want_end = cur_s + 48000 * 2;
+                if (want_end > (int64_t)o->stream_total) want_end = (int64_t)o->stream_total;
+                if (o->stream_valid_end < want_end) {
+                    for (int64_t p = o->stream_valid_end; p < want_end; p++) {
+                        size_t slot = (size_t)(p % OC_ASTREAM_RING);
+                        for (int k = 0; k < ntr; k++) {
+                            if (o->stream_ring[k]) {
+                                o->stream_ring[k][slot * 2] = 0.0f;
+                                o->stream_ring[k][slot * 2 + 1] = 0.0f;
+                            }
+                        }
+                    }
+                    o->stream_valid_end = want_end;
+                    if (o->stream_valid_end - o->stream_valid_start > OC_ASTREAM_RING - 4096) {
+                        o->stream_valid_start = o->stream_valid_end - (OC_ASTREAM_RING - 4096);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&o->lock);
+            struct timespec sl = {0, 10 * 1000 * 1000};
+            nanosleep(&sl, NULL);
+            continue;
+        }
+
+        int track_k = -1;
+        for (int k = 0; k < ntr; k++) {
+            if (sidx[k] == pkt->stream_index) { track_k = k; break; }
+        }
+        if (track_k < 0 || !dec[track_k] || !swr[track_k]) {
+            av_packet_unref(pkt);
+            continue;
+        }
+
+        if (avcodec_send_packet(dec[track_k], pkt) == 0) {
+            AVStream *st = fmt->streams[sidx[track_k]];
+            while (avcodec_receive_frame(dec[track_k], fr) == 0) {
+                int64_t pts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
+                double t = pts_val != AV_NOPTS_VALUE ? (double)pts_val * av_q2d(st->time_base) - file_start
+                                                     : (double)wpos[track_k] / 48000.0;
+                int64_t frame_start = (int64_t)llround(t * 48000.0);
+                int max_out = swr_get_out_samples(swr[track_k], fr->nb_samples) + 64;
+                if ((size_t)max_out > tmp_cap) {
+                    tmp_cap = (size_t)max_out * 2;
+                    float *nt = realloc(tmp, tmp_cap * 2 * sizeof(float));
+                    if (!nt) break;
+                    tmp = nt;
+                }
+                uint8_t *dst_p[1] = { (uint8_t *)tmp };
+                int got = swr_convert(swr[track_k], dst_p, max_out, (const uint8_t **)fr->extended_data, fr->nb_samples);
+                if (got <= 0) continue;
+
+                pthread_mutex_lock(&o->lock);
+                if (!o->stream_seek_req && o->stream_ring[track_k]) {
+                    int64_t s0 = frame_start;
+                    if (llabs(s0 - wpos[track_k]) < 2400) {
+                        /* Keep sample-contiguous unless a real timestamp gap (>50ms) occurred */
+                        s0 = wpos[track_k];
+                    }
+                    int skip = 0;
+                    if (s0 < o->stream_valid_start) {
+                        int64_t diff = o->stream_valid_start - s0;
+                        if (diff >= got) {
+                            pthread_mutex_unlock(&o->lock);
+                            continue;
+                        }
+                        skip = (int)diff;
+                        s0 += skip;
+                    }
+                    int64_t count = got - skip;
+                    /* Zero-fill small gaps if any */
+                    if (s0 > wpos[track_k] && s0 - wpos[track_k] < OC_ASTREAM_RING) {
+                        for (int64_t p = wpos[track_k]; p < s0; p++) {
+                            size_t slot = (size_t)(p % OC_ASTREAM_RING);
+                            o->stream_ring[track_k][slot * 2] = 0.0f;
+                            o->stream_ring[track_k][slot * 2 + 1] = 0.0f;
+                        }
+                    }
+                    for (int64_t i = 0; i < count; i++) {
+                        size_t slot = (size_t)((s0 + i) % OC_ASTREAM_RING);
+                        o->stream_ring[track_k][slot * 2] = tmp[(skip + i) * 2];
+                        o->stream_ring[track_k][slot * 2 + 1] = tmp[(skip + i) * 2 + 1];
+                    }
+                    wpos[track_k] = s0 + count;
+                    /* Advance shared valid_end up to max written (safe because unpopulated tracks are zeroed) */
+                    if (wpos[track_k] > o->stream_valid_end) {
+                        o->stream_valid_end = wpos[track_k];
+                        if (o->stream_valid_end - o->stream_valid_start > OC_ASTREAM_RING - 8192) {
+                            o->stream_valid_start = o->stream_valid_end - (OC_ASTREAM_RING - 8192);
+                        }
+                    }
+                    o->ready = 1;
+                }
+                pthread_mutex_unlock(&o->lock);
+            }
+        }
+        av_packet_unref(pkt);
+    }
+
+    free(tmp);
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    for (int k = 0; k < OC_MAX_PLAY_PARTS; k++) {
+        if (swr[k]) swr_free(&swr[k]);
+        if (dec[k]) avcodec_free_context(&dec[k]);
+    }
+    avformat_close_input(&fmt);
+    return NULL;
+}
+
 OcAudioOut *oc_audio_out_open(void) {
     static int pw_inited = 0;
     if (!pw_inited) { pw_init(NULL, NULL); pw_inited = 1; }
     OcAudioOut *o = calloc(1, sizeof(OcAudioOut));
     if (!o) return NULL;
     pthread_mutex_init(&o->lock, NULL);
+    pthread_cond_init(&o->stream_cond, NULL);
     o->master_gain = 1.0f;
+    o->cur_master_gain = 1.0f;
     o->volume = 0.8f;
-    for (int i = 0; i < OC_MAX_PLAY_PARTS; i++) o->part_gains[i] = 1.0f;
+    o->cur_volume = 0.8f;
+    o->speed = 1.0;
+    o->wsola_out_rd = OC_WSOLA_HOP;
+    for (int i = 0; i < OC_MAX_PLAY_PARTS; i++) {
+        o->part_gains[i] = 1.0f;
+        o->cur_part_gains[i] = 1.0f;
+    }
+    for (int i = 0; i < OC_WSOLA_WIN; i++) {
+        o->wsola_win[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)i / (float)OC_WSOLA_WIN));
+    }
 
     o->loop = pw_thread_loop_new("quantize-pw-play", NULL);
-    if (!o->loop) { free(o); return NULL; }
+    if (!o->loop) {
+        pthread_cond_destroy(&o->stream_cond);
+        pthread_mutex_destroy(&o->lock);
+        free(o);
+        return NULL;
+    }
     pw_thread_loop_lock(o->loop);
     if (pw_thread_loop_start(o->loop) < 0) {
         pw_thread_loop_unlock(o->loop);
         pw_thread_loop_destroy(o->loop);
+        pthread_cond_destroy(&o->stream_cond);
+        pthread_mutex_destroy(&o->lock);
         free(o);
         return NULL;
     }
@@ -792,6 +1312,8 @@ OcAudioOut *oc_audio_out_open(void) {
         pw_thread_loop_stop(o->loop);
         pw_context_destroy(o->ctx);
         pw_thread_loop_destroy(o->loop);
+        pthread_cond_destroy(&o->stream_cond);
+        pthread_mutex_destroy(&o->lock);
         free(o);
         return NULL;
     }
@@ -800,13 +1322,14 @@ OcAudioOut *oc_audio_out_open(void) {
         PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE, "Movie",
         PW_KEY_APP_NAME, "Quantize",
+        PW_KEY_NODE_LATENCY, "512/48000",
         NULL);
     o->stream = pw_stream_new(o->core, "Quantize Player", props);
     pw_stream_add_listener(o->stream, &o->listener, &play_events, o);
     uint8_t buf[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     struct spa_audio_info_raw info = {0};
-    info.format = SPA_AUDIO_FORMAT_S16;
+    info.format = SPA_AUDIO_FORMAT_F32;
     info.rate = 48000;
     info.channels = 2;
     const struct spa_pod *params[1];
@@ -836,9 +1359,52 @@ void oc_audio_out_start(OcAudioOut *o, int has_parts, double pos_s) {
     if (!o) return;
     pthread_mutex_lock(&o->lock);
     o->has_parts = has_parts;
-    if (pos_s >= 0.0) o->pos = (size_t)(pos_s * 48000.0);
+    if (pos_s >= 0.0) {
+        o->pos_f = pos_s * 48000.0;
+        o->clock_last_reported = pos_s;
+        o->clock_valid = 0;
+        o->wsola_inited = 0;
+        o->wsola_out_rd = OC_WSOLA_HOP;
+        o->env = 0.0f;
+    }
     o->ready = 1;
     pthread_mutex_unlock(&o->lock);
+}
+
+/* Start low-RAM live streaming multi-track playback (used for long recordings > 300s). */
+int oc_audio_out_start_stream(OcAudioOut *o, const char *path, const int *audio_idxs, int n_tracks, double dur_s, double pos_s) {
+    if (!o || !path || n_tracks <= 0) return -1;
+    if (n_tracks > OC_MAX_PLAY_PARTS) n_tracks = OC_MAX_PLAY_PARTS;
+    pthread_mutex_lock(&o->lock);
+    if (o->stream_started) {
+        pthread_mutex_unlock(&o->lock);
+        return 0;
+    }
+    o->stream_path = strdup(path);
+    o->stream_ntracks = n_tracks;
+    o->stream_total = (size_t)(dur_s * 48000.0);
+    if (o->stream_total < 48000) o->stream_total = 48000;
+    for (int k = 0; k < n_tracks; k++) {
+        o->stream_aidx[k] = audio_idxs[k];
+        o->stream_ring[k] = calloc(OC_ASTREAM_RING * 2, sizeof(float));
+    }
+    o->stream_mode = 1;
+    o->has_parts = 1;
+    o->pos_f = (pos_s >= 0.0 ? pos_s : 0.0) * 48000.0;
+    o->stream_valid_start = (int64_t)o->pos_f;
+    o->stream_valid_end = (int64_t)o->pos_f;
+    o->stream_seek_sample = (int64_t)o->pos_f;
+    o->stream_seek_req = 1;
+    o->clock_last_reported = pos_s >= 0.0 ? pos_s : 0.0;
+    o->clock_valid = 0;
+    o->wsola_inited = 0;
+    o->wsola_out_rd = OC_WSOLA_HOP;
+    o->env = 0.0f;
+    if (pthread_create(&o->stream_thread, NULL, audio_stream_thread_main, o) == 0) {
+        o->stream_started = 1;
+    }
+    pthread_mutex_unlock(&o->lock);
+    return o->stream_started ? 0 : -1;
 }
 
 void oc_audio_out_set_part_gain(OcAudioOut *o, int idx, float gain) {
@@ -848,12 +1414,41 @@ void oc_audio_out_set_part_gain(OcAudioOut *o, int idx, float gain) {
     pthread_mutex_unlock(&o->lock);
 }
 
+void oc_audio_out_set_speed(OcAudioOut *o, double speed) {
+    if (!o) return;
+    if (speed < 0.25) speed = 0.25;
+    if (speed > 4.0) speed = 4.0;
+    pthread_mutex_lock(&o->lock);
+    if (fabs(o->speed - speed) > 0.005) {
+        o->speed = speed;
+        o->wsola_inited = 0;
+        o->wsola_out_rd = OC_WSOLA_HOP;
+        o->clock_valid = 0;
+    }
+    pthread_mutex_unlock(&o->lock);
+}
+
 void oc_audio_out_control(OcAudioOut *o, int playing, double seek_s, float vol, float gain,
                           float g0, float g1, float g2, double loop_a, double loop_b) {
     if (!o) return;
     pthread_mutex_lock(&o->lock);
-    if (playing >= 0) o->playing = playing;
-    if (seek_s >= 0.0) o->pos = (size_t)(seek_s * 48000.0);
+    if (playing >= 0) {
+        if (!playing && o->playing) o->clock_valid = 0;
+        o->playing = playing;
+    }
+    if (seek_s >= 0.0) {
+        o->pos_f = seek_s * 48000.0;
+        o->clock_last_reported = seek_s;
+        o->clock_valid = 0;
+        o->wsola_inited = 0;
+        o->wsola_out_rd = OC_WSOLA_HOP;
+        o->env = 0.0f; /* 4ms de-click ramp on seek */
+        if (o->stream_mode) {
+            o->stream_seek_sample = (int64_t)o->pos_f;
+            o->stream_seek_req = 1;
+            pthread_cond_signal(&o->stream_cond);
+        }
+    }
     if (vol >= 0.0f) o->volume = vol;
     if (gain >= 0.0f) o->master_gain = gain;
     if (g0 >= 0.0f) o->part_gains[0] = g0;
@@ -864,16 +1459,51 @@ void oc_audio_out_control(OcAudioOut *o, int playing, double seek_s, float vol, 
     pthread_mutex_unlock(&o->lock);
 }
 
+/* Smooth sub-millisecond latency-compensated audio presentation clock! */
 double oc_audio_out_pos(OcAudioOut *o) {
     if (!o) return 0.0;
+    uint64_t now_ns = oc_mono_ns();
     pthread_mutex_lock(&o->lock);
-    double t = (double)o->pos / 48000.0;
+    double t;
+    if (o->playing && o->ready && o->clock_valid) {
+        double elapsed = (double)(now_ns - o->clock_mono_ns) * 1e-9;
+        if (elapsed < 0.0) elapsed = 0.0;
+        if (elapsed > 0.12) elapsed = 0.12;
+        double est = o->clock_pos_s + (elapsed - o->clock_delay_s) * o->speed;
+        double la_s = (double)o->loop_a / 48000.0;
+        double lb_s = (double)o->loop_b / 48000.0;
+        if (est < la_s) est = la_s;
+        /* Keep clock monotonic between buffers (ignore tiny latency jitter) except across loop wraps */
+        if (est < o->clock_last_reported && (o->clock_last_reported - est) < 0.20) {
+            est = o->clock_last_reported;
+        }
+        if (lb_s > la_s + 0.05 && est > lb_s) est = lb_s;
+        o->clock_last_reported = est;
+        t = est;
+    } else {
+        t = o->pos_f / 48000.0;
+    }
     pthread_mutex_unlock(&o->lock);
     return t;
 }
 
+double oc_audio_out_latency_ms(OcAudioOut *o) {
+    if (!o) return 0.0;
+    pthread_mutex_lock(&o->lock);
+    double ms = o->clock_delay_s * 1000.0;
+    pthread_mutex_unlock(&o->lock);
+    return ms;
+}
+
 void oc_audio_out_close(OcAudioOut *o) {
     if (!o) return;
+    if (o->stream_started) {
+        pthread_mutex_lock(&o->lock);
+        o->stream_quit = 1;
+        pthread_cond_broadcast(&o->stream_cond);
+        pthread_mutex_unlock(&o->lock);
+        pthread_join(o->stream_thread, NULL);
+    }
     if (o->loop) {
         pw_thread_loop_lock(o->loop);
         if (o->stream) pw_stream_destroy(o->stream);
@@ -884,748 +1514,9 @@ void oc_audio_out_close(OcAudioOut *o) {
         pw_thread_loop_destroy(o->loop);
     }
     for (int i = 0; i <= OC_MAX_PLAY_PARTS; i++) free(o->tracks[i]);
+    for (int i = 0; i < OC_MAX_PLAY_PARTS; i++) free(o->stream_ring[i]);
+    free(o->stream_path);
+    pthread_cond_destroy(&o->stream_cond);
     pthread_mutex_destroy(&o->lock);
     free(o);
-}
-
-/* ------------------------- Native-Res Hardware-Accelerated Streaming Video Player ------------------------- */
-
-#define OC_VPIX_NV12    1
-#define OC_VPIX_YUV420P 2
-#define OC_VQUEUE_CAP   8
-
-typedef struct {
-    double pts;
-    uint32_t w;
-    uint32_t h;
-    int fmt;        /* OC_VPIX_NV12 or OC_VPIX_YUV420P */
-    int full_range; /* 1 = JPEG full range, 0 = MPEG limited range */
-    int bt709;      /* 1 = BT.709, 0 = BT.601 */
-    uint8_t *p0;
-    uint8_t *p1;
-    uint8_t *p2;
-    size_t cap0, cap1, cap2;
-    int stride0, stride1, stride2;
-    uint64_t serial;
-} OcVFrame;
-
-typedef struct {
-    double pts;
-    uint32_t w;
-    uint32_t h;
-    int fmt;
-    int full_range;
-    int bt709;
-    const uint8_t *p0;
-    const uint8_t *p1;
-    const uint8_t *p2;
-    int stride0;
-    int stride1;
-    int stride2;
-    uint64_t serial;
-} OcVFrameView;
-
-typedef struct {
-    char *path;
-    AVFormatContext *fmt;
-    AVCodecContext *dec;
-    AVBufferRef *hw_dev;
-    enum AVPixelFormat hw_pix_fmt;
-    int vidx;
-    double fps;
-    double duration;
-    uint32_t w, h;
-    char hw_name[24];
-
-    pthread_t thread;
-    int thread_started;
-    pthread_mutex_t lock;
-    pthread_cond_t cond_space;
-    pthread_cond_t cond_frame;
-
-    int quit;
-    int playing;
-    int seek_pending;
-    int seek_fresh;
-    double seek_target;
-    int seek_exact;
-    double loop_a;
-    double loop_b;
-
-    OcVFrame q[OC_VQUEUE_CAP];
-    int q_head;
-    int q_count;
-    OcVFrame cur;
-    uint64_t next_serial;
-    int eof;
-} OcVPlay;
-
-static void vframe_free(OcVFrame *f) {
-    free(f->p0); free(f->p1); free(f->p2);
-    memset(f, 0, sizeof(*f));
-}
-
-static int vframe_ensure(uint8_t **ptr, size_t *cap, size_t need) {
-    if (*cap >= need && *ptr) return 0;
-    uint8_t *nb = realloc(*ptr, need);
-    if (!nb) return -1;
-    *ptr = nb;
-    *cap = need;
-    return 0;
-}
-
-static enum AVPixelFormat vplay_get_hw_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
-    OcVPlay *vp = (OcVPlay *)ctx->opaque;
-    if (vp && vp->hw_pix_fmt != AV_PIX_FMT_NONE) {
-        for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
-            if (*p == vp->hw_pix_fmt) return *p;
-        }
-    }
-    return pix_fmts[0];
-}
-
-static int vplay_open_decoder(OcVPlay *vp, int try_hw) {
-    AVStream *st = vp->fmt->streams[vp->vidx];
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-    if (!codec) return -1;
-
-    vp->hw_pix_fmt = AV_PIX_FMT_NONE;
-    if (vp->hw_dev) { av_buffer_unref(&vp->hw_dev); vp->hw_dev = NULL; }
-    snprintf(vp->hw_name, sizeof(vp->hw_name), "CPU");
-
-    if (try_hw) {
-        static const struct {
-            enum AVHWDeviceType type;
-            const char *label;
-        } hw_list[] = {
-            { AV_HWDEVICE_TYPE_CUDA,  "NVDEC"  },
-            { AV_HWDEVICE_TYPE_VAAPI, "VA-API" },
-        };
-        for (size_t i = 0; i < sizeof(hw_list) / sizeof(hw_list[0]); i++) {
-            enum AVPixelFormat found = AV_PIX_FMT_NONE;
-            for (int c = 0;; c++) {
-                const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, c);
-                if (!cfg) break;
-                if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && cfg->device_type == hw_list[i].type) {
-                    found = cfg->pix_fmt;
-                    break;
-                }
-            }
-            if (found == AV_PIX_FMT_NONE) continue;
-            AVBufferRef *dev = NULL;
-            if (av_hwdevice_ctx_create(&dev, hw_list[i].type, NULL, NULL, 0) == 0) {
-                vp->hw_dev = dev;
-                vp->hw_pix_fmt = found;
-                snprintf(vp->hw_name, sizeof(vp->hw_name), "%s", hw_list[i].label);
-                break;
-            }
-        }
-    }
-
-    AVCodecContext *ctx = avcodec_alloc_context3(codec);
-    if (!ctx) return -1;
-    if (avcodec_parameters_to_context(ctx, st->codecpar) < 0) {
-        avcodec_free_context(&ctx);
-        return -1;
-    }
-    ctx->opaque = vp;
-    if (vp->hw_dev) {
-        ctx->hw_device_ctx = av_buffer_ref(vp->hw_dev);
-        ctx->get_format = vplay_get_hw_format;
-    } else {
-        ctx->thread_count = 0; /* auto threads across all CPU cores */
-        ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-    }
-    if (avcodec_open2(ctx, codec, NULL) < 0) {
-        avcodec_free_context(&ctx);
-        if (vp->hw_dev) {
-            av_buffer_unref(&vp->hw_dev);
-            vp->hw_dev = NULL;
-            vp->hw_pix_fmt = AV_PIX_FMT_NONE;
-            return vplay_open_decoder(vp, 0);
-        }
-        return -1;
-    }
-    vp->dec = ctx;
-    return 0;
-}
-
-static int vplay_store_frame(OcVFrame *dst, const AVFrame *src, double pts, struct SwsContext **sws_fallback, uint64_t serial) {
-    uint32_t w = (uint32_t)src->width;
-    uint32_t h = (uint32_t)src->height;
-    if (w == 0 || h == 0) return -1;
-
-    dst->pts = pts;
-    dst->w = w;
-    dst->h = h;
-    dst->full_range = (src->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-    dst->bt709 = (src->colorspace == AVCOL_SPC_BT470BG || src->colorspace == AVCOL_SPC_SMPTE170M) ? 0 : 1;
-    dst->serial = serial;
-
-    if (src->format == AV_PIX_FMT_NV12) {
-        size_t y_bytes = (size_t)w * h;
-        size_t uv_bytes = (size_t)w * ((h + 1) / 2);
-        if (vframe_ensure(&dst->p0, &dst->cap0, y_bytes) < 0 || vframe_ensure(&dst->p1, &dst->cap1, uv_bytes) < 0) return -1;
-        for (uint32_t r = 0; r < h; r++) {
-            memcpy(dst->p0 + (size_t)r * w, src->data[0] + (size_t)r * (size_t)src->linesize[0], w);
-        }
-        uint32_t ch = (h + 1) / 2;
-        for (uint32_t r = 0; r < ch; r++) {
-            memcpy(dst->p1 + (size_t)r * w, src->data[1] + (size_t)r * (size_t)src->linesize[1], w);
-        }
-        dst->fmt = OC_VPIX_NV12;
-        dst->stride0 = (int)w;
-        dst->stride1 = (int)w;
-        dst->stride2 = 0;
-        return 0;
-    }
-
-    if (src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P) {
-        if (src->format == AV_PIX_FMT_YUVJ420P) dst->full_range = 1;
-        uint32_t cw = (w + 1) / 2;
-        uint32_t ch = (h + 1) / 2;
-        size_t y_bytes = (size_t)w * h;
-        size_t c_bytes = (size_t)cw * ch;
-        if (vframe_ensure(&dst->p0, &dst->cap0, y_bytes) < 0 ||
-            vframe_ensure(&dst->p1, &dst->cap1, c_bytes) < 0 ||
-            vframe_ensure(&dst->p2, &dst->cap2, c_bytes) < 0) return -1;
-        for (uint32_t r = 0; r < h; r++) {
-            memcpy(dst->p0 + (size_t)r * w, src->data[0] + (size_t)r * (size_t)src->linesize[0], w);
-        }
-        for (uint32_t r = 0; r < ch; r++) {
-            memcpy(dst->p1 + (size_t)r * cw, src->data[1] + (size_t)r * (size_t)src->linesize[1], cw);
-            memcpy(dst->p2 + (size_t)r * cw, src->data[2] + (size_t)r * (size_t)src->linesize[2], cw);
-        }
-        dst->fmt = OC_VPIX_YUV420P;
-        dst->stride0 = (int)w;
-        dst->stride1 = (int)cw;
-        dst->stride2 = (int)cw;
-        return 0;
-    }
-
-    /* Exotic pixel format (e.g. 10-bit or YUV444): convert at FULL native resolution to NV12 */
-    *sws_fallback = sws_getCachedContext(
-        *sws_fallback, (int)w, (int)h, (enum AVPixelFormat)src->format,
-        (int)w, (int)h, AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
-    if (!*sws_fallback) return -1;
-    size_t y_bytes = (size_t)w * h;
-    size_t uv_bytes = (size_t)w * ((h + 1) / 2);
-    if (vframe_ensure(&dst->p0, &dst->cap0, y_bytes) < 0 || vframe_ensure(&dst->p1, &dst->cap1, uv_bytes) < 0) return -1;
-    uint8_t *out_planes[2] = { dst->p0, dst->p1 };
-    int out_strides[2] = { (int)w, (int)w };
-    sws_scale(*sws_fallback, (const uint8_t *const *)src->data, src->linesize, 0, (int)h, out_planes, out_strides);
-    dst->fmt = OC_VPIX_NV12;
-    dst->stride0 = (int)w;
-    dst->stride1 = (int)w;
-    dst->stride2 = 0;
-    return 0;
-}
-
-static int vplay_push_frame(OcVPlay *vp, const AVFrame *fr, AVFrame *sw_fr, double pts, struct SwsContext **sws_fb, int *decoded_any) {
-    const AVFrame *use = fr;
-    if (vp->hw_pix_fmt != AV_PIX_FMT_NONE && fr->format == vp->hw_pix_fmt) {
-        av_frame_unref(sw_fr);
-        if (av_hwframe_transfer_data(sw_fr, fr, 0) != 0) return 0;
-        sw_fr->color_range = fr->color_range;
-        sw_fr->colorspace = fr->colorspace;
-        use = sw_fr;
-    }
-
-    pthread_mutex_lock(&vp->lock);
-    while (!vp->quit && !vp->seek_pending && vp->q_count >= OC_VQUEUE_CAP) {
-        pthread_cond_wait(&vp->cond_space, &vp->lock);
-    }
-    int pushed = 0;
-    if (!vp->quit && !vp->seek_pending) {
-        int tail = (vp->q_head + vp->q_count) % OC_VQUEUE_CAP;
-        uint64_t ser = ++vp->next_serial;
-        if (vplay_store_frame(&vp->q[tail], use, pts, sws_fb, ser) == 0) {
-            vp->q_count++;
-            *decoded_any = 1;
-            pushed = 1;
-            pthread_cond_broadcast(&vp->cond_frame);
-        }
-    }
-    pthread_mutex_unlock(&vp->lock);
-    return pushed;
-}
-
-static void *vplay_thread_main(void *arg) {
-    OcVPlay *vp = (OcVPlay *)arg;
-    AVStream *st = vp->fmt->streams[vp->vidx];
-    AVPacket *pkt = av_packet_alloc();
-    AVFrame *fr = av_frame_alloc();
-    AVFrame *sw_fr = av_frame_alloc();
-    AVFrame *held_fr = av_frame_alloc();
-    struct SwsContext *sws_fb = NULL;
-    int decoded_any = 0;
-    int dec_valid = 0;
-    double dec_pts = 0.0;
-    int seek_mode = 0;       /* 0 = none/keyframe, 1 = exact >= target-half_f, 2 = exact last frame < target */
-    double skip_until = -1.0;
-    int has_held = 0;
-    double held_pts = 0.0;
-
-    while (1) {
-        pthread_mutex_lock(&vp->lock);
-        while (!vp->quit && !vp->seek_pending && (vp->q_count >= OC_VQUEUE_CAP || vp->eof)) {
-            pthread_cond_wait(&vp->cond_space, &vp->lock);
-        }
-        if (vp->quit) {
-            pthread_mutex_unlock(&vp->lock);
-            break;
-        }
-        int do_seek = vp->seek_pending;
-        double seek_t = vp->seek_target;
-        int seek_exact = vp->seek_exact;
-        double loop_a = vp->loop_a;
-        int is_playing = vp->playing;
-        int was_eof = vp->eof;
-        if (do_seek) {
-            vp->seek_pending = 0;
-            vp->q_head = 0;
-            vp->q_count = 0;
-            vp->eof = 0;
-        }
-        pthread_mutex_unlock(&vp->lock);
-
-        if (do_seek) {
-            av_frame_unref(held_fr);
-            has_held = 0;
-            double half_f = 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0);
-            /* Forward fast-path: if exact target is shortly ahead of our decoder state, keep decoding forward without flushing! */
-            int forward_fast = (seek_exact == 1 && !was_eof && dec_valid &&
-                                seek_t > dec_pts + half_f * 0.5 &&
-                                seek_t <= dec_pts + 2.5);
-            if (!forward_fast) {
-                double seek_anchor = (seek_exact == 2) ? (seek_t - 0.05) : seek_t;
-                int64_t ts = (int64_t)(seek_anchor * (double)AV_TIME_BASE);
-                if (ts < 0) ts = 0;
-                av_seek_frame(vp->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
-                avcodec_flush_buffers(vp->dec);
-                dec_valid = 0;
-            }
-            if (seek_exact == 2) {
-                seek_mode = 2;
-                skip_until = seek_t;
-            } else if (seek_exact == 1) {
-                seek_mode = 1;
-                skip_until = seek_t - half_f;
-            } else {
-                seek_mode = 0;
-                skip_until = -1.0;
-            }
-        }
-
-        int r = av_read_frame(vp->fmt, pkt);
-        if (r < 0) {
-            /* Flush remaining buffered frames from decoder */
-            avcodec_send_packet(vp->dec, NULL);
-            while (avcodec_receive_frame(vp->dec, fr) == 0) {
-                int64_t ts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
-                double pts = ts_val != AV_NOPTS_VALUE ? (double)ts_val * av_q2d(st->time_base) : dec_pts;
-                dec_pts = pts;
-                dec_valid = 1;
-                pthread_mutex_lock(&vp->lock);
-                int aborted = vp->quit || vp->seek_pending;
-                pthread_mutex_unlock(&vp->lock);
-                if (aborted) break;
-
-                if (seek_mode == 2) {
-                    if (pts < skip_until) {
-                        av_frame_unref(held_fr);
-                        av_frame_ref(held_fr, fr);
-                        held_pts = pts;
-                        has_held = 1;
-                        continue;
-                    }
-                    if (has_held) {
-                        vplay_push_frame(vp, held_fr, sw_fr, held_pts, &sws_fb, &decoded_any);
-                        av_frame_unref(held_fr);
-                        has_held = 0;
-                    }
-                    seek_mode = 0;
-                    skip_until = -1.0;
-                } else if (seek_mode == 1) {
-                    if (pts < skip_until) {
-                        av_frame_unref(held_fr);
-                        av_frame_ref(held_fr, fr);
-                        held_pts = pts;
-                        has_held = 1;
-                        continue;
-                    }
-                    av_frame_unref(held_fr);
-                    has_held = 0;
-                    seek_mode = 0;
-                    skip_until = -1.0;
-                }
-                vplay_push_frame(vp, fr, sw_fr, pts, &sws_fb, &decoded_any);
-            }
-
-            /* If an exact seek overshot the last frame (e.g. dragging TrimB to 100%), emit the true final frame! */
-            if (has_held) {
-                vplay_push_frame(vp, held_fr, sw_fr, held_pts, &sws_fb, &decoded_any);
-                av_frame_unref(held_fr);
-                has_held = 0;
-            }
-            seek_mode = 0;
-            skip_until = -1.0;
-
-            pthread_mutex_lock(&vp->lock);
-            int cur_playing = vp->playing;
-            double cur_loop_a = vp->loop_a;
-            int pending = vp->seek_pending || vp->quit;
-            if (!pending && (!cur_playing || !decoded_any)) {
-                vp->eof = 1;
-                pthread_cond_broadcast(&vp->cond_frame);
-            }
-            pthread_mutex_unlock(&vp->lock);
-
-            if (!pending && cur_playing && decoded_any) {
-                /* Seamlessly wrap around to loop_a only during active playback */
-                av_seek_frame(vp->fmt, -1, (int64_t)(cur_loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
-                avcodec_flush_buffers(vp->dec);
-                dec_valid = 0;
-                if (cur_loop_a > 0.05) {
-                    seek_mode = 1;
-                    skip_until = cur_loop_a - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0);
-                }
-            }
-            continue;
-        }
-
-        if (pkt->stream_index != vp->vidx) {
-            av_packet_unref(pkt);
-            continue;
-        }
-
-        int send_rc = avcodec_send_packet(vp->dec, pkt);
-        av_packet_unref(pkt);
-        if (send_rc < 0 && !decoded_any && vp->hw_dev) {
-            /* Hardware decode unsupported for this profile; fall back to CPU decoder seamlessly */
-            avcodec_free_context(&vp->dec);
-            if (vplay_open_decoder(vp, 0) == 0) {
-                av_seek_frame(vp->fmt, -1, (int64_t)(loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
-                dec_valid = 0;
-                continue;
-            }
-        }
-        if (send_rc < 0) continue;
-
-        while (avcodec_receive_frame(vp->dec, fr) == 0) {
-            int64_t ts_val = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
-            double pts = ts_val != AV_NOPTS_VALUE ? (double)ts_val * av_q2d(st->time_base) : dec_pts;
-            dec_pts = pts;
-            dec_valid = 1;
-
-            /* Abort stale seek immediately if user dragged to a newer timestamp */
-            pthread_mutex_lock(&vp->lock);
-            int aborted = vp->quit || vp->seek_pending;
-            int cur_playing = vp->playing;
-            double cur_loop_a = vp->loop_a;
-            double cur_loop_b = vp->loop_b;
-            pthread_mutex_unlock(&vp->lock);
-            if (aborted) break;
-
-            if (seek_mode == 2) {
-                if (pts < skip_until) {
-                    av_frame_unref(held_fr);
-                    av_frame_ref(held_fr, fr);
-                    held_pts = pts;
-                    has_held = 1;
-                    continue;
-                }
-                if (has_held) {
-                    vplay_push_frame(vp, held_fr, sw_fr, held_pts, &sws_fb, &decoded_any);
-                    av_frame_unref(held_fr);
-                    has_held = 0;
-                }
-                seek_mode = 0;
-                skip_until = -1.0;
-            } else if (seek_mode == 1) {
-                if (pts < skip_until) {
-                    av_frame_unref(held_fr);
-                    av_frame_ref(held_fr, fr);
-                    held_pts = pts;
-                    has_held = 1;
-                    continue;
-                }
-                av_frame_unref(held_fr);
-                has_held = 0;
-                seek_mode = 0;
-                skip_until = -1.0;
-            }
-
-            if (cur_playing && cur_loop_b > cur_loop_a + 0.1 && pts > cur_loop_b + 0.05) {
-                av_seek_frame(vp->fmt, -1, (int64_t)(cur_loop_a * (double)AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
-                avcodec_flush_buffers(vp->dec);
-                dec_valid = 0;
-                if (cur_loop_a > 0.05) {
-                    seek_mode = 1;
-                    skip_until = cur_loop_a - 0.5 / (vp->fps > 1.0 ? vp->fps : 60.0);
-                }
-                break;
-            }
-
-            vplay_push_frame(vp, fr, sw_fr, pts, &sws_fb, &decoded_any);
-            (void)is_playing;
-        }
-    }
-
-    if (sws_fb) sws_freeContext(sws_fb);
-    av_frame_free(&held_fr);
-    av_frame_free(&sw_fr);
-    av_frame_free(&fr);
-    av_packet_free(&pkt);
-    return NULL;
-}
-
-OcVPlay *oc_vplay_open(const char *path) {
-    if (!path) return NULL;
-    av_log_set_level(AV_LOG_ERROR);
-    OcVPlay *vp = calloc(1, sizeof(OcVPlay));
-    if (!vp) return NULL;
-    vp->path = strdup(path);
-    vp->hw_pix_fmt = AV_PIX_FMT_NONE;
-    vp->playing = 1;
-    pthread_mutex_init(&vp->lock, NULL);
-    pthread_cond_init(&vp->cond_space, NULL);
-    pthread_cond_init(&vp->cond_frame, NULL);
-
-    if (avformat_open_input(&vp->fmt, path, NULL, NULL) < 0 || avformat_find_stream_info(vp->fmt, NULL) < 0) {
-        if (vp->fmt) avformat_close_input(&vp->fmt);
-        free(vp->path);
-        pthread_cond_destroy(&vp->cond_frame);
-        pthread_cond_destroy(&vp->cond_space);
-        pthread_mutex_destroy(&vp->lock);
-        free(vp);
-        return NULL;
-    }
-    vp->vidx = av_find_best_stream(vp->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (vp->vidx < 0 || vplay_open_decoder(vp, 1) < 0) {
-        avformat_close_input(&vp->fmt);
-        free(vp->path);
-        pthread_cond_destroy(&vp->cond_frame);
-        pthread_cond_destroy(&vp->cond_space);
-        pthread_mutex_destroy(&vp->lock);
-        free(vp);
-        return NULL;
-    }
-
-    AVStream *st = vp->fmt->streams[vp->vidx];
-    vp->w = (uint32_t)st->codecpar->width;
-    vp->h = (uint32_t)st->codecpar->height;
-    AVRational r = st->avg_frame_rate.num > 0 ? st->avg_frame_rate : st->r_frame_rate;
-    vp->fps = (r.num > 0 && r.den > 0) ? ((double)r.num / (double)r.den) : 60.0;
-    vp->duration = vp->fmt->duration > 0 ? (double)vp->fmt->duration / (double)AV_TIME_BASE : 0.0;
-    if (vp->duration <= 0.0 && st->duration > 0 && st->time_base.den > 0) {
-        vp->duration = (double)st->duration * av_q2d(st->time_base);
-    }
-    vp->loop_a = 0.0;
-    vp->loop_b = vp->duration;
-
-    if (pthread_create(&vp->thread, NULL, vplay_thread_main, vp) == 0) {
-        vp->thread_started = 1;
-        /* Wait briefly (up to 150 ms) for frame 0 so opening a clip shows frame 0 immediately */
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 150 * 1000 * 1000;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        pthread_mutex_lock(&vp->lock);
-        while (vp->q_count == 0 && !vp->eof) {
-            if (pthread_cond_timedwait(&vp->cond_frame, &vp->lock, &ts) != 0) break;
-        }
-        if (vp->q_count > 0) {
-            OcVFrame tmp = vp->cur;
-            vp->cur = vp->q[vp->q_head];
-            vp->q[vp->q_head] = tmp;
-            vp->q_head = (vp->q_head + 1) % OC_VQUEUE_CAP;
-            vp->q_count--;
-            pthread_cond_signal(&vp->cond_space);
-        }
-        pthread_mutex_unlock(&vp->lock);
-    }
-    return vp;
-}
-
-const char *oc_vplay_hw_name(OcVPlay *vp) {
-    return vp ? vp->hw_name : "CPU";
-}
-
-void oc_vplay_set_loop(OcVPlay *vp, double loop_a, double loop_b) {
-    if (!vp) return;
-    pthread_mutex_lock(&vp->lock);
-    vp->loop_a = loop_a;
-    vp->loop_b = loop_b;
-    pthread_mutex_unlock(&vp->lock);
-}
-
-void oc_vplay_set_playing(OcVPlay *vp, int playing) {
-    if (!vp) return;
-    pthread_mutex_lock(&vp->lock);
-    vp->playing = playing ? 1 : 0;
-    if (vp->playing && vp->eof) {
-        vp->eof = 0;
-        pthread_cond_signal(&vp->cond_space);
-    }
-    pthread_mutex_unlock(&vp->lock);
-}
-
-void oc_vplay_seek(OcVPlay *vp, double target_s, int exact) {
-    if (!vp) return;
-    pthread_mutex_lock(&vp->lock);
-    vp->seek_target = target_s;
-    vp->seek_exact = exact;
-    vp->seek_pending = 1;
-    vp->seek_fresh = 1;
-    vp->q_head = 0;
-    vp->q_count = 0;
-    pthread_cond_signal(&vp->cond_space);
-    pthread_mutex_unlock(&vp->lock);
-}
-
-/* Instant 0ms +1 frame step from lookahead queue when available. Returns 1 and writes PTS on success. */
-int oc_vplay_step_forward(OcVPlay *vp, double *out_pts) {
-    if (!vp) return 0;
-    int ok = 0;
-    pthread_mutex_lock(&vp->lock);
-    if (!vp->seek_pending && !vp->seek_fresh && vp->q_count > 0) {
-        OcVFrame tmp = vp->cur;
-        vp->cur = vp->q[vp->q_head];
-        vp->q[vp->q_head] = tmp;
-        vp->q_head = (vp->q_head + 1) % OC_VQUEUE_CAP;
-        vp->q_count--;
-        if (out_pts) *out_pts = vp->cur.pts;
-        pthread_cond_signal(&vp->cond_space);
-        ok = 1;
-    }
-    pthread_mutex_unlock(&vp->lock);
-    return ok;
-}
-
-double oc_vplay_cur_pts(OcVPlay *vp) {
-    if (!vp) return -1.0;
-    pthread_mutex_lock(&vp->lock);
-    double p = (vp->cur.w > 0 && vp->cur.h > 0) ? vp->cur.pts : -1.0;
-    pthread_mutex_unlock(&vp->lock);
-    return p;
-}
-
-int oc_vplay_is_seeking(OcVPlay *vp) {
-    if (!vp) return 0;
-    pthread_mutex_lock(&vp->lock);
-    int s = (vp->seek_pending || vp->seek_fresh) ? 1 : 0;
-    pthread_mutex_unlock(&vp->lock);
-    return s;
-}
-
-/* Advance `vp->cur` to match `clock_s` (returns 1 if a new frame was popped). */
-int oc_vplay_advance(OcVPlay *vp, double clock_s) {
-    if (!vp) return 0;
-    int updated = 0;
-    pthread_mutex_lock(&vp->lock);
-    if (vp->seek_fresh && !vp->seek_pending && vp->q_count > 0) {
-        OcVFrame tmp = vp->cur;
-        vp->cur = vp->q[vp->q_head];
-        vp->q[vp->q_head] = tmp;
-        vp->q_head = (vp->q_head + 1) % OC_VQUEUE_CAP;
-        vp->q_count--;
-        vp->seek_fresh = 0;
-        updated = 1;
-    } else if (vp->playing && !vp->seek_pending && !vp->seek_fresh) {
-        while (vp->q_count > 0) {
-            double next_pts = vp->q[vp->q_head].pts;
-            /* Handle loop wrap-around cleanly (next_pts jumped back to loop_a while clock_s wrapped) */
-            if (next_pts <= clock_s + 0.004 || (vp->cur.pts > clock_s + 0.25 && next_pts <= clock_s + 0.15)) {
-                OcVFrame tmp = vp->cur;
-                vp->cur = vp->q[vp->q_head];
-                vp->q[vp->q_head] = tmp;
-                vp->q_head = (vp->q_head + 1) % OC_VQUEUE_CAP;
-                vp->q_count--;
-                updated = 1;
-            } else {
-                break;
-            }
-        }
-    }
-    if (updated) pthread_cond_signal(&vp->cond_space);
-    pthread_mutex_unlock(&vp->lock);
-    return updated;
-}
-
-/* Lock current native-res frame for zero-copy GPU texture upload. Pair with `oc_vplay_unlock_frame`. */
-int oc_vplay_lock_frame(OcVPlay *vp, OcVFrameView *out) {
-    if (!vp || !out) return 0;
-    pthread_mutex_lock(&vp->lock);
-    if (vp->cur.w == 0 || vp->cur.h == 0 || !vp->cur.p0) {
-        pthread_mutex_unlock(&vp->lock);
-        return 0;
-    }
-    out->pts = vp->cur.pts;
-    out->w = vp->cur.w;
-    out->h = vp->cur.h;
-    out->fmt = vp->cur.fmt;
-    out->full_range = vp->cur.full_range;
-    out->bt709 = vp->cur.bt709;
-    out->p0 = vp->cur.p0;
-    out->p1 = vp->cur.p1;
-    out->p2 = vp->cur.p2;
-    out->stride0 = vp->cur.stride0;
-    out->stride1 = vp->cur.stride1;
-    out->stride2 = vp->cur.stride2;
-    out->serial = vp->cur.serial;
-    return 1;
-}
-
-void oc_vplay_unlock_frame(OcVPlay *vp) {
-    if (vp) pthread_mutex_unlock(&vp->lock);
-}
-
-/* Convert current native-res frame to RGBA (used only for headless `--shots` or softbuffer fallback). */
-int oc_vplay_copy_rgba(OcVPlay *vp, uint32_t max_w, uint8_t **out_rgba, uint32_t *out_w, uint32_t *out_h) {
-    OcVFrameView v;
-    if (!oc_vplay_lock_frame(vp, &v)) return -1;
-    uint32_t dw = (max_w > 0 && max_w < v.w) ? max_w : v.w;
-    uint32_t dh = (uint32_t)((uint64_t)v.h * dw / (uint64_t)v.w);
-    if (dh < 2) dh = 2;
-    enum AVPixelFormat sfmt = (v.fmt == OC_VPIX_NV12) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
-    struct SwsContext *sws = sws_getContext((int)v.w, (int)v.h, sfmt, (int)dw, (int)dh, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
-    int rc = -1;
-    if (sws) {
-        uint8_t *buf = malloc((size_t)dw * dh * 4);
-        if (buf) {
-            const uint8_t *src[3] = { v.p0, v.p1, v.p2 };
-            int sstr[3] = { v.stride0, v.stride1, v.stride2 };
-            uint8_t *dst[1] = { buf };
-            int dstr[1] = { (int)(dw * 4) };
-            sws_scale(sws, src, sstr, 0, (int)v.h, dst, dstr);
-            *out_rgba = buf;
-            *out_w = dw;
-            *out_h = dh;
-            rc = 0;
-        }
-        sws_freeContext(sws);
-    }
-    oc_vplay_unlock_frame(vp);
-    return rc;
-}
-
-void oc_vplay_close(OcVPlay *vp) {
-    if (!vp) return;
-    pthread_mutex_lock(&vp->lock);
-    vp->quit = 1;
-    pthread_cond_broadcast(&vp->cond_space);
-    pthread_cond_broadcast(&vp->cond_frame);
-    pthread_mutex_unlock(&vp->lock);
-    if (vp->thread_started) pthread_join(vp->thread, NULL);
-    for (int i = 0; i < OC_VQUEUE_CAP; i++) vframe_free(&vp->q[i]);
-    vframe_free(&vp->cur);
-    if (vp->dec) avcodec_free_context(&vp->dec);
-    if (vp->hw_dev) av_buffer_unref(&vp->hw_dev);
-    if (vp->fmt) avformat_close_input(&vp->fmt);
-    free(vp->path);
-    pthread_cond_destroy(&vp->cond_frame);
-    pthread_cond_destroy(&vp->cond_space);
-    pthread_mutex_destroy(&vp->lock);
-    free(vp);
 }

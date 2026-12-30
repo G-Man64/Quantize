@@ -31,7 +31,8 @@ pub struct OcVFrameView {
     pub h: u32,
     pub fmt: c_int,
     pub full_range: c_int,
-    pub bt709: c_int,
+    pub color_space: c_int,
+    pub transfer: c_int,
     pub p0: *const u8,
     pub p1: *const u8,
     pub p2: *const u8,
@@ -39,6 +40,58 @@ pub struct OcVFrameView {
     pub stride1: c_int,
     pub stride2: c_int,
     pub serial: u64,
+}
+
+#[repr(C)]
+struct OcVPlayStatsRaw {
+    w: u32,
+    h: u32,
+    fps: f64,
+    duration: f64,
+    bitrate: i64,
+    audio_tracks: u32,
+    color_space: c_int,
+    transfer: c_int,
+    full_range: c_int,
+    is_hw: c_int,
+    hw_name: [c_char; 24],
+    codec_name: [c_char; 32],
+    pix_fmt_name: [c_char; 32],
+    decoded_frames: u64,
+    dropped_frames: u64,
+    cache_hits: u64,
+    queue_depth: c_int,
+    cache_depth: c_int,
+}
+
+#[repr(C)]
+pub struct OcThumbScrubOpaque {
+    _private: [u8; 0],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlayerStats {
+    pub w: u32,
+    pub h: u32,
+    pub fps: f64,
+    pub duration: f64,
+    pub bitrate: i64,
+    pub audio_tracks: u32,
+    pub color_space: &'static str,
+    pub transfer: &'static str,
+    pub full_range: bool,
+    pub is_hw: bool,
+    pub hw_name: String,
+    pub codec_name: String,
+    pub pix_fmt_name: String,
+    pub decoded_frames: u64,
+    pub dropped_frames: u64,
+    pub cache_hits: u64,
+    pub queue_depth: i32,
+    pub cache_depth: i32,
+    pub audio_latency_ms: f64,
+    pub av_sync_ms: f64,
+    pub streaming_audio: bool,
 }
 
 #[repr(C)]
@@ -100,17 +153,23 @@ extern "C" {
     fn oc_audio_out_open() -> *mut OcAudioOutOpaque;
     fn oc_audio_out_set_track(o: *mut OcAudioOutOpaque, idx: c_int, pcm: *const f32, frames: usize);
     fn oc_audio_out_start(o: *mut OcAudioOutOpaque, has_parts: c_int, pos_s: f64);
+    fn oc_audio_out_start_stream(o: *mut OcAudioOutOpaque, path: *const c_char, audio_idxs: *const c_int, n_tracks: c_int, dur_s: f64, pos_s: f64) -> c_int;
     fn oc_audio_out_set_part_gain(o: *mut OcAudioOutOpaque, idx: c_int, gain: f32);
+    fn oc_audio_out_set_speed(o: *mut OcAudioOutOpaque, speed: f64);
     fn oc_audio_out_control(o: *mut OcAudioOutOpaque, playing: c_int, seek_s: f64, vol: f32, gain: f32, g0: f32, g1: f32, g2: f32, loop_a: f64, loop_b: f64);
     fn oc_audio_out_pos(o: *mut OcAudioOutOpaque) -> f64;
+    fn oc_audio_out_latency_ms(o: *mut OcAudioOutOpaque) -> f64;
     fn oc_audio_out_close(o: *mut OcAudioOutOpaque);
 
     fn oc_vplay_open(path: *const c_char) -> *mut OcVPlayOpaque;
     fn oc_vplay_hw_name(vp: *mut OcVPlayOpaque) -> *const c_char;
+    fn oc_vplay_get_stats(vp: *mut OcVPlayOpaque, out: *mut OcVPlayStatsRaw);
     fn oc_vplay_set_loop(vp: *mut OcVPlayOpaque, loop_a: f64, loop_b: f64);
+    fn oc_vplay_set_speed(vp: *mut OcVPlayOpaque, speed: f64);
     fn oc_vplay_set_playing(vp: *mut OcVPlayOpaque, playing: c_int);
     fn oc_vplay_seek(vp: *mut OcVPlayOpaque, target_s: f64, exact: c_int);
     fn oc_vplay_step_forward(vp: *mut OcVPlayOpaque, out_pts: *mut f64) -> c_int;
+    fn oc_vplay_step_backward(vp: *mut OcVPlayOpaque, out_pts: *mut f64) -> c_int;
     fn oc_vplay_cur_pts(vp: *mut OcVPlayOpaque) -> f64;
     fn oc_vplay_is_seeking(vp: *mut OcVPlayOpaque) -> c_int;
     fn oc_vplay_advance(vp: *mut OcVPlayOpaque, clock_s: f64) -> c_int;
@@ -119,10 +178,16 @@ extern "C" {
     fn oc_vplay_copy_rgba(vp: *mut OcVPlayOpaque, max_w: u32, out_rgba: *mut *mut u8, out_w: *mut u32, out_h: *mut u32) -> c_int;
     fn oc_vplay_close(vp: *mut OcVPlayOpaque);
 
+    fn oc_tscrub_open(path: *const c_char, target_w: u32) -> *mut OcThumbScrubOpaque;
+    fn oc_tscrub_request(ts: *mut OcThumbScrubOpaque, target_s: f64);
+    fn oc_tscrub_take(ts: *mut OcThumbScrubOpaque, out_pts: *mut f64, out_rgba: *mut *mut u8, out_w: *mut u32, out_h: *mut u32) -> c_int;
+    fn oc_tscrub_close(ts: *mut OcThumbScrubOpaque);
+
     pub fn oc_gl_create_wayland(wl_display: *mut c_void, wl_surface: *mut c_void, w: c_int, h: c_int) -> *mut OcGlOpaque;
     pub fn oc_gl_create_x11(x_display: *mut c_void, x_window: libc::c_ulong, w: c_int, h: c_int) -> *mut OcGlOpaque;
     pub fn oc_gl_resize(g: *mut OcGlOpaque, w: c_int, h: c_int);
     pub fn oc_gl_upload_ui(g: *mut OcGlOpaque, rgba: *const u8, w: u32, h: u32);
+    pub fn oc_gl_upload_ui_region(g: *mut OcGlOpaque, rgba: *const u8, full_w: u32, full_h: u32, y_start: u32, y_h: u32);
     pub fn oc_gl_upload_video(
         g: *mut OcGlOpaque,
         serial: u64,
@@ -130,7 +195,8 @@ extern "C" {
         h: u32,
         fmt: c_int,
         full_range: c_int,
-        bt709: c_int,
+        color_space: c_int,
+        transfer: c_int,
         p0: *const u8,
         s0: c_int,
         p1: *const u8,
@@ -737,6 +803,7 @@ pub struct Player {
     pub h: u32,
     pub fps: f64,
     pub hw_decoder: String,
+    pub codec_name: String,
     pub playing: bool,
     pub speed: f64,
     pub pos: f64,
@@ -764,9 +831,14 @@ pub struct Player {
     /// `audio` plays, so it is the clock. First the full mix of the file, soon after that the parts.
     audio_on: bool,
     parts_on: bool,
+    streaming_audio: bool,
     pub stems: crate::stems::Stems,
     video: *mut OcVPlayOpaque,
     cached_rgba_serial: u64,
+    /// Dedicated background hover-scrub preview thumbnail decoder (isolated from main playback).
+    thumb_scrub: *mut OcThumbScrubOpaque,
+    pub hover_thumb: Option<(f64, Img)>,
+    last_hover_req: Option<f64>,
 }
 
 #[derive(Default)]
@@ -793,14 +865,17 @@ impl Loading {
 
 impl Player {
     pub fn open(path: &Path, volume: f32) -> Option<Self> {
-        let (w, h, fps, dur, _at) = probe(path)?;
-        let dur = dur.max(0.1);
         let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
         let video = unsafe { oc_vplay_open(c_path.as_ptr()) };
-        let hw_decoder = if !video.is_null() {
-            unsafe { std::ffi::CStr::from_ptr(oc_vplay_hw_name(video)).to_string_lossy().into_owned() }
+        let (w, h, fps, dur, hw_decoder, codec_name) = if !video.is_null() {
+            let mut st: OcVPlayStatsRaw = unsafe { std::mem::zeroed() };
+            unsafe { oc_vplay_get_stats(video, &mut st) };
+            let hw = unsafe { std::ffi::CStr::from_ptr(st.hw_name.as_ptr()).to_string_lossy().into_owned() };
+            let cn = unsafe { std::ffi::CStr::from_ptr(st.codec_name.as_ptr()).to_string_lossy().into_owned() };
+            (st.w, st.h, st.fps, st.duration.max(0.1), hw, cn)
         } else {
-            "CPU".into()
+            let (w, h, fps, dur, _at) = probe(path)?;
+            (w, h, fps, dur.max(0.1), "CPU".into(), "video".into())
         };
 
         let audio = unsafe { oc_audio_out_open() };
@@ -860,32 +935,55 @@ impl Player {
         let track_count = parts_present.iter().filter(|&&b| b).count();
         let has_parts = track_count >= 1;
 
-        // Load audio tracks asynchronously into PipeWire playback buffer so opening a clip is instant!
+        let mut audio_on = false;
+        let mut parts_on = false;
+        let mut streaming_audio = false;
+
+        // Load audio tracks:
+        //  - For long recordings (> 300s): use live multi-track ring streamer (<10 MB RAM, instant startup & seek!).
+        //  - For standard clips (<= 300s): decode asynchronously + run FFT stem separation (`stems.rs`)!
         if !audio.is_null() {
-            let p_clone = path.to_path_buf();
-            let audio_addr = audio as usize;
-            if let Some(i) = track_indices[0].filter(|_| has_parts) {
-                let (load, path) = (loading.clone(), p_clone.clone());
+            if dur > 300.0 && has_parts {
+                let mut aidxs: [c_int; crate::audio::MAX_PARTS] = [-1; crate::audio::MAX_PARTS];
+                let mut n_tr = 0usize;
+                for k in 0..crate::audio::MAX_PARTS {
+                    if let Some(ai) = track_indices[k + 1] {
+                        aidxs[k] = ai as c_int;
+                        n_tr = k + 1;
+                    }
+                }
+                if n_tr > 0 && unsafe { oc_audio_out_start_stream(audio, c_path.as_ptr(), aidxs.as_ptr(), n_tr as c_int, dur, 0.0) } == 0 {
+                    audio_on = true;
+                    parts_on = true;
+                    streaming_audio = true;
+                }
+            }
+            if !streaming_audio {
+                let p_clone = path.to_path_buf();
+                let audio_addr = audio as usize;
+                if let Some(i) = track_indices[0].filter(|_| has_parts) {
+                    let (load, path) = (loading.clone(), p_clone.clone());
+                    std::thread::spawn(move || {
+                        let pcm = decode_audio_range(&path, i, 0.0, 0.0).filter(|p| !p.is_empty() && load.done.lock().unwrap().is_none());
+                        load.give(audio_addr, pcm.map(|p| (0, p)).into_iter().collect(), || load.mix.store(true, Ordering::Release));
+                    });
+                }
+                let load = loading.clone();
                 std::thread::spawn(move || {
-                    let pcm = decode_audio_range(&path, i, 0.0, 0.0).filter(|p| !p.is_empty() && load.done.lock().unwrap().is_none());
-                    load.give(audio_addr, pcm.map(|p| (0, p)).into_iter().collect(), || load.mix.store(true, Ordering::Release));
+                    let mut got: Vec<(c_int, Vec<f32>)> = vec![];
+                    let mut stems = crate::stems::Stems::default();
+                    if has_parts {
+                        let idx = std::array::from_fn(|k| track_indices[k + 1]);
+                        let (parts, found) = decode_stems(&p_clone, &idx, 0.0, 0.0, &load.stop);
+                        stems = found;
+                        got.extend(parts.into_iter().enumerate().filter_map(|(k, p)| Some((k as c_int + 1, p?))));
+                    } else if let Some(pcm) = track_indices[0].and_then(|i| decode_audio_range(&p_clone, i, 0.0, 0.0)) {
+                        got.push((0, pcm));
+                    }
+                    got.retain(|t| !t.1.is_empty());
+                    load.give(audio_addr, got, || *load.done.lock().unwrap() = Some(stems));
                 });
             }
-            let load = loading.clone();
-            std::thread::spawn(move || {
-                let mut got: Vec<(c_int, Vec<f32>)> = vec![];
-                let mut stems = crate::stems::Stems::default();
-                if has_parts {
-                    let idx = std::array::from_fn(|k| track_indices[k + 1]);
-                    let (parts, found) = decode_stems(&p_clone, &idx, 0.0, 0.0, &load.stop);
-                    stems = found;
-                    got.extend(parts.into_iter().enumerate().filter_map(|(k, p)| Some((k as c_int + 1, p?))));
-                } else if let Some(pcm) = track_indices[0].and_then(|i| decode_audio_range(&p_clone, i, 0.0, 0.0)) {
-                    got.push((0, pcm));
-                }
-                got.retain(|t| !t.1.is_empty());
-                load.give(audio_addr, got, || *load.done.lock().unwrap() = Some(stems));
-            });
         }
 
         let pl = Player {
@@ -895,6 +993,7 @@ impl Player {
             h,
             fps: if fps.is_finite() && fps > 1.0 { fps } else { 60.0 },
             hw_decoder,
+            codec_name,
             playing: true,
             speed: 1.0,
             pos: 0.0,
@@ -917,14 +1016,138 @@ impl Player {
             sync_pos_on_land: false,
             audio,
             loading,
-            audio_on: false,
-            parts_on: false,
+            audio_on,
+            parts_on,
+            streaming_audio,
             stems: Default::default(),
             video,
             cached_rgba_serial: 0,
+            thumb_scrub: std::ptr::null_mut(),
+            hover_thumb: None,
+            last_hover_req: None,
         };
         pl.sync_audio(Some(0.0));
         Some(pl)
+    }
+
+    /// Lazily open the dedicated background hover-thumbnail preview decoder and request a frame at `t`.
+    pub fn request_hover_preview(&mut self, t: f64) {
+        let t = t.clamp(0.0, self.duration);
+        if self.last_hover_req.is_some_and(|prev| (prev - t).abs() < 0.06) {
+            return;
+        }
+        if self.thumb_scrub.is_null() {
+            if let Ok(c_path) = CString::new(self.path.as_os_str().as_bytes()) {
+                self.thumb_scrub = unsafe { oc_tscrub_open(c_path.as_ptr(), 240) };
+            }
+        }
+        if !self.thumb_scrub.is_null() {
+            self.last_hover_req = Some(t);
+            unsafe { oc_tscrub_request(self.thumb_scrub, t) };
+        }
+    }
+
+    /// Poll for a completed hover-preview thumbnail. Returns `true` if `self.hover_thumb` updated.
+    pub fn poll_hover_preview(&mut self) -> bool {
+        if self.thumb_scrub.is_null() {
+            return false;
+        }
+        let (mut pts, mut ptr, mut w, mut h) = (0.0f64, std::ptr::null_mut(), 0u32, 0u32);
+        if unsafe { oc_tscrub_take(self.thumb_scrub, &mut pts, &mut ptr, &mut w, &mut h) } != 0
+            && !ptr.is_null()
+            && w > 0
+            && h > 0
+        {
+            let len = (w * h * 4) as usize;
+            let px = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+            unsafe { oc_media_free(ptr as *mut c_void) };
+            self.hover_thumb = Some((pts, Img::new(w, h, px)));
+            return true;
+        }
+        false
+    }
+
+    /// Query live technical stats (codec, colorimetry, HDR, HW decoder, cache hits, drops, PipeWire latency).
+    pub fn stats(&self) -> PlayerStats {
+        let mut s = PlayerStats {
+            w: self.w,
+            h: self.h,
+            fps: self.fps,
+            duration: self.duration,
+            hw_name: self.hw_decoder.clone(),
+            codec_name: self.codec_name.clone(),
+            streaming_audio: self.streaming_audio,
+            ..Default::default()
+        };
+        if !self.video.is_null() {
+            let mut raw: OcVPlayStatsRaw = unsafe { std::mem::zeroed() };
+            unsafe { oc_vplay_get_stats(self.video, &mut raw) };
+            s.bitrate = raw.bitrate;
+            s.audio_tracks = raw.audio_tracks;
+            s.color_space = match raw.color_space {
+                0 => "BT.601",
+                2 => "BT.2020",
+                _ => "BT.709",
+            };
+            s.transfer = match raw.transfer {
+                1 => "HDR10 (PQ)",
+                2 => "HLG",
+                _ => "SDR",
+            };
+            s.full_range = raw.full_range != 0;
+            s.is_hw = raw.is_hw != 0;
+            s.hw_name = unsafe { std::ffi::CStr::from_ptr(raw.hw_name.as_ptr()).to_string_lossy().into_owned() };
+            s.codec_name = unsafe { std::ffi::CStr::from_ptr(raw.codec_name.as_ptr()).to_string_lossy().into_owned() };
+            s.pix_fmt_name = unsafe { std::ffi::CStr::from_ptr(raw.pix_fmt_name.as_ptr()).to_string_lossy().into_owned() };
+            s.decoded_frames = raw.decoded_frames;
+            s.dropped_frames = raw.dropped_frames;
+            s.cache_hits = raw.cache_hits;
+            s.queue_depth = raw.queue_depth;
+            s.cache_depth = raw.cache_depth;
+            let vpts = self.cur_frame_pts();
+            if vpts >= 0.0 {
+                s.av_sync_ms = (vpts - self.pos) * 1000.0;
+            }
+        }
+        if !self.audio.is_null() && self.audio_on {
+            s.audio_latency_ms = unsafe { oc_audio_out_latency_ms(self.audio) };
+        }
+        s
+    }
+
+    /// Save the current full native-resolution decoded frame as a lossless PNG screenshot.
+    pub fn save_screenshot(&self, folder: &Path) -> Result<PathBuf, String> {
+        if self.video.is_null() {
+            return Err("No active video frame".into());
+        }
+        let (mut ptr, mut w, mut h) = (std::ptr::null_mut(), 0u32, 0u32);
+        let rc = unsafe { oc_vplay_copy_rgba(self.video, 0, &mut ptr, &mut w, &mut h) };
+        if rc != 0 || ptr.is_null() || w == 0 || h == 0 {
+            return Err("Failed to capture current video frame".into());
+        }
+        let len = (w * h * 4) as usize;
+        let rgba = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+        unsafe { oc_media_free(ptr as *mut c_void) };
+
+        let _ = std::fs::create_dir_all(folder);
+        let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+        let ms = (self.cur_frame_pts().max(0.0) * 1000.0).round() as u64;
+        let secs = ms / 1000;
+        let frac = (ms % 1000) / 10;
+        let mut dst = folder.join(format!("{stem} ({:02}m{:02}s.{:02}).png", secs / 60, secs % 60, frac));
+        let mut idx = 2u32;
+        while dst.exists() {
+            dst = folder.join(format!("{stem} ({:02}m{:02}s.{:02}) {idx}.png", secs / 60, secs % 60, frac));
+            idx += 1;
+        }
+        let file = std::fs::File::create(&dst).map_err(|e| format!("Cannot write screenshot: {e}"))?;
+        let bw = std::io::BufWriter::new(file);
+        let mut enc = png::Encoder::new(bw, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().map_err(|e| format!("PNG header failed: {e}"))?;
+        writer.write_image_data(&rgba).map_err(|e| format!("PNG encode failed: {e}"))?;
+        Ok(dst)
     }
 
     /// Toggle mute on track `i`, remembering its previous non-zero volume when unmuting.
@@ -997,17 +1220,19 @@ impl Player {
 
     pub fn sync_audio(&self, seek: Option<f64>) {
         let (eff_a, eff_b) = self.effective_loop();
-        let normal_speed = (self.speed - 1.0).abs() < 0.01;
+        let forward_audio_speed = self.speed >= 0.2 && self.speed <= 4.5;
         if !self.video.is_null() {
             unsafe {
                 oc_vplay_set_loop(self.video, eff_a, eff_b);
+                oc_vplay_set_speed(self.video, self.speed.abs().max(0.25));
                 oc_vplay_set_playing(self.video, (self.playing && self.speed > 0.0) as c_int);
             }
         }
         if self.audio.is_null() { return; }
         let vol = if self.muted { 0.0 } else { self.volume };
-        let audio_playing = self.playing && normal_speed;
+        let audio_playing = self.playing && forward_audio_speed;
         unsafe {
+            oc_audio_out_set_speed(self.audio, self.speed.clamp(0.25, 4.0));
             for k in 0..crate::audio::MAX_PARTS {
                 oc_audio_out_set_part_gain(self.audio, k as c_int, self.part_gains[k]);
             }
@@ -1103,6 +1328,7 @@ impl Player {
     }
 
     /// Step forward or backward by `delta` native video frames (pauses playback automatically).
+    /// Uses 0ms lookahead queue & LRU frame cache for both `+1f` and `-1f`!
     pub fn step_frame(&mut self, delta: i32) {
         self.playing = false;
         if self.speed < 0.0 {
@@ -1129,6 +1355,15 @@ impl Player {
             return;
         }
         if delta == -1 && !self.video.is_null() {
+            self.sync_audio(None);
+            let mut prev_pts = 0.0;
+            if unsafe { oc_vplay_step_backward(self.video, &mut prev_pts) } != 0 {
+                self.pos = prev_pts.clamp(0.0, self.duration);
+                self.last_tick = Instant::now();
+                self.sync_pos_on_land = false;
+                self.sync_audio(Some(self.pos));
+                return;
+            }
             let cur = self.cur_frame_pts();
             let target = (cur - 0.0005).max(0.0);
             self.pos = (cur - step).max(0.0);
@@ -1148,24 +1383,26 @@ impl Player {
         self.seek(next);
     }
 
-    /// Advance playback clock (synced to PipeWire hardware audio clock when active) and pop ready video frame.
-    /// Returns `true` if a new video frame or playback position needs presentation.
-    pub fn tick(&mut self) -> bool {
+    /// Advance playback clock (synced to latency-compensated PipeWire F32 audio clock at all speeds 0.25x-4x)
+    /// and pop ready video frame. Returns `(pos_changed, frame_changed)` so the UI can present new video frames
+    /// at full native refresh rate without wasting CPU re-rendering the entire UI canvas!
+    pub fn tick_detail(&mut self) -> (bool, bool) {
         let dt = self.last_tick.elapsed().as_secs_f64();
         self.last_tick = Instant::now();
-        let mut changed = false;
+        let mut pos_changed = false;
+        let mut frame_changed = false;
         if !self.parts_on {
             self.take_loaded();
         }
 
         let (eff_a, eff_b) = self.effective_loop();
-        let normal_speed = (self.speed - 1.0).abs() < 0.01;
+        let forward_audio_speed = self.speed >= 0.2 && self.speed <= 4.5;
 
         if self.playing {
             if self.speed < 0.0 {
-                // Reverse shuttle (J key): step smoothly backwards and refresh preview at ~25Hz
+                // Reverse shuttle (J key): step smoothly backwards and refresh preview at ~30Hz
                 self.pos = (self.pos + dt * self.speed).max(0.0);
-                changed = true;
+                pos_changed = true;
                 if self.pos <= 0.001 {
                     self.pos = 0.0;
                     self.playing = false;
@@ -1174,26 +1411,26 @@ impl Player {
                     if !self.video.is_null() {
                         unsafe { oc_vplay_seek(self.video, 0.0, 1) };
                     }
-                } else if self.last_rev_seek.elapsed() >= std::time::Duration::from_millis(38) {
+                } else if self.last_rev_seek.elapsed() >= std::time::Duration::from_millis(32) {
                     self.last_rev_seek = Instant::now();
                     if !self.video.is_null() {
                         unsafe { oc_vplay_seek(self.video, self.pos, 1) };
                     }
                 }
-            } else if normal_speed && self.audio_on {
+            } else if forward_audio_speed && self.audio_on {
                 let apos = unsafe { oc_audio_out_pos(self.audio) };
                 if apos.is_finite() && apos >= 0.0 && apos <= self.duration + 0.1 {
-                    if (apos - self.pos).abs() > 0.001 {
+                    if (apos - self.pos).abs() > 0.0005 {
                         self.pos = apos.clamp(0.0, self.duration);
-                        changed = true;
+                        pos_changed = true;
                     }
                 } else {
-                    self.pos += dt;
-                    changed = true;
+                    self.pos += dt * self.speed;
+                    pos_changed = true;
                 }
             } else {
                 self.pos += dt * self.speed;
-                changed = true;
+                pos_changed = true;
             }
             if self.speed > 0.0 && self.pos >= eff_b {
                 self.pos = eff_a;
@@ -1201,7 +1438,7 @@ impl Player {
                 if !self.video.is_null() {
                     unsafe { oc_vplay_seek(self.video, eff_a, 1) };
                 }
-                changed = true;
+                pos_changed = true;
             }
         }
 
@@ -1215,13 +1452,19 @@ impl Player {
                     }
                     self.sync_pos_on_land = false;
                 }
-                changed = true;
+                frame_changed = true;
             }
         }
-        changed
+        (pos_changed, frame_changed)
     }
 
-    /// Upload current native-resolution NV12/YUV420P frame directly to GPU textures (zero RGBA copy).
+    pub fn tick(&mut self) -> bool {
+        let (p, f) = self.tick_detail();
+        p || f
+    }
+
+    /// Upload current native-resolution video frame (NV12 / YUV420P / P010 / YUV420P10 / YUV422P / YUV444P)
+    /// directly to GPU textures via ping-pong PBOs (zero RGBA copy).
     pub fn upload_to_gl(&self, gl: *mut OcGlOpaque) -> bool {
         if gl.is_null() || self.video.is_null() {
             return false;
@@ -1238,7 +1481,8 @@ impl Player {
                 view.h,
                 view.fmt,
                 view.full_range,
-                view.bt709,
+                view.color_space,
+                view.transfer,
                 view.p0,
                 view.stride0,
                 view.p1,
@@ -1291,6 +1535,10 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        if !self.thumb_scrub.is_null() {
+            unsafe { oc_tscrub_close(self.thumb_scrub) };
+            self.thumb_scrub = std::ptr::null_mut();
+        }
         if !self.video.is_null() {
             unsafe { oc_vplay_close(self.video) };
             self.video = std::ptr::null_mut();

@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/c/kde_dbus.c");
     println!("cargo:rerun-if-changed=src/c/tray_logo.h");
     println!("cargo:rerun-if-changed=src/c/media_ff.c");
+    println!("cargo:rerun-if-changed=src/c/video_player.c");
     println!("cargo:rerun-if-changed=src/c/gl_present.c");
 
     // 1. Compile Vulkan compute shader (BGRA/RGBA -> NV12 + 4-tap area downscale) to SPIR-V
@@ -54,6 +55,7 @@ fn main() {
         .file("src/c/gpu_enc.c")
         .file("src/c/kde_dbus.c")
         .file("src/c/media_ff.c")
+        .file("src/c/video_player.c")
         .file("src/c/gl_present.c")
         .flag_if_supported("-O2")
         .flag_if_supported("-Wno-unused-parameter")
