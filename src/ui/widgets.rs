@@ -40,6 +40,7 @@ pub(super) enum Menu {
     Mic,
     DiscordLimit,
     CompressGame,
+    ArchiveGame,
     /// The source of an own audio track.
     Track(usize),
 }
@@ -227,6 +228,13 @@ impl UiState {
                 let mut v = vec![item("All games", None, self.compress_game_filter.is_none(), Action::CompressGameFilter(None))];
                 v.extend(self.games_seen.iter().map(|g| {
                     item(g, None, self.compress_game_filter.as_deref() == Some(g.as_str()), Action::CompressGameFilter(Some(g.clone())))
+                }));
+                v
+            }
+            Menu::ArchiveGame => {
+                let mut v = vec![item("All games", None, self.archive_game_filter.is_none(), Action::ArchiveGameFilter(None))];
+                v.extend(self.archive_games_seen.iter().map(|g| {
+                    item(g, None, self.archive_game_filter.as_deref() == Some(g.as_str()), Action::ArchiveGameFilter(Some(g.clone())))
                 }));
                 v
             }

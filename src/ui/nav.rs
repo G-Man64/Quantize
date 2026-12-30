@@ -23,12 +23,13 @@ struct Tab {
 }
 
 /// All tabs, in their order. A new page needs one line here, both layouts use it.
-const TABS: [Tab; 5] = [
+const TABS: [Tab; 6] = [
     Tab { page: Page::Library, icon: icons::MOVIE, name: "Library", tip: "Library\tCtrl+1", low: false },
     Tab { page: Page::Editor, icon: icons::SCISSORS, name: "Editor", tip: "Editor\tCtrl+2", low: false },
     Tab { page: Page::Compress, icon: icons::STACK_2, name: "Compress", tip: "Compress\tCtrl+3", low: false },
-    Tab { page: Page::Values, icon: icons::GAUGE, name: "Stats", tip: "Stats\tCtrl+4", low: true },
-    Tab { page: Page::Settings, icon: icons::SETTINGS, name: "Settings", tip: "Settings\tCtrl+5", low: true },
+    Tab { page: Page::Archive, icon: icons::ARCHIVE, name: "Archive", tip: "Archive\tCtrl+4", low: false },
+    Tab { page: Page::Values, icon: icons::GAUGE, name: "Stats", tip: "Stats\tCtrl+5", low: true },
+    Tab { page: Page::Settings, icon: icons::SETTINGS, name: "Settings", tip: "Settings\tCtrl+6", low: true },
 ];
 
 impl UiState {
@@ -51,7 +52,7 @@ impl UiState {
     }
 
     fn on_tab(&self, page: Page) -> bool {
-        self.page == page || (page == Page::Library && self.page == Page::Viewer)
+        self.page == page || (self.page == Page::Viewer && self.viewer_origin == page)
     }
 
     fn compress_tab_badge(&self) -> Option<(String, C)> {
@@ -157,7 +158,7 @@ impl UiState {
         let y = (BAR - CTL) * 0.5;
         let left = if self.settings.sidebar {
             let name = match self.page {
-                Page::Viewer => "Library",
+                Page::Viewer => if self.viewer_origin == Page::Archive { "Archive" } else { "Library" },
                 p => TABS.iter().find(|t| t.page == p).map_or("", |t| t.name),
             };
             let mut x = main.x;
@@ -240,7 +241,7 @@ impl UiState {
         if let Some(ref logo) = self.logo {
             c.image(logo, r(x, (BAR - 28.0) * 0.5, 28.0, 28.0), 0.0);
         }
-        let short = self.w < 1040.0;
+        let short = self.w < 1140.0;
         let mut x = x + 38.0;
         if !short {
             let tw = c.measure("Quantize", 16.0, true) + 4.0;

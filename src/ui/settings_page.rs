@@ -155,6 +155,7 @@ impl UiState {
         let rows = vec![
             row("Confirmation dialogs", "Ask before actions like deleting clips", Ctl::Toggle(self.settings.confirm_dialogs, Action::ToggleConfirmDialogs)),
             row("Auto-queue cuts for Compress", "Add saved cuts to your Batch Compress queue", Ctl::Toggle(self.settings.auto_queue_cuts, Action::ToggleAutoQueueCuts)),
+            row("Auto-archive cuts after Copy", "Move cut clips to their game folder in Archive after copying", Ctl::Toggle(self.settings.auto_archive_cuts, Action::ToggleAutoArchiveCuts)),
         ];
         self.group(c, x, y, w, "Behavior", rows);
 
@@ -382,10 +383,22 @@ impl UiState {
             comp_btns.push(("Reset".into(), None, Action::ResetCompressedFolder, false));
         }
 
+        let arch_custom = s.has_archive_folder();
+        let arch_info = if arch_custom {
+            s.archive_folder.display().to_string()
+        } else {
+            "Not set — choose a folder for archived clips".into()
+        };
+        let mut arch_btns = vec![("Browse".into(), Some(icons::FOLDER), Action::BrowseArchiveFolder, false)];
+        if arch_custom {
+            arch_btns.push(("Reset".into(), None, Action::ResetArchiveFolder, false));
+        }
+
         let rows = vec![
             row("Raw folder", s.folder.display().to_string(), Ctl::Buttons(vec![("Browse".into(), Some(icons::FOLDER), Action::BrowseFolder, false)])),
             row("Cut folder", cut_info, Ctl::Buttons(cut_btns)),
             row("Compressed folder", comp_info, Ctl::Buttons(comp_btns)),
+            row("Archive folder", arch_info, Ctl::Buttons(arch_btns)),
             row("Subfolder per game", "", Ctl::Toggle(s.folders, Action::ToggleFolders)),
             row("Storage limit", "Trashes oldest clips (keeps favorites)", Ctl::Choices(
                 choices(&tidy::LIMITS, s.limit_gb, Action::SetLimitGb),

@@ -17,7 +17,7 @@ pub(super) enum CompressFilter {
 pub(super) enum JobStatus {
     Pending,
     Running { frac: f32, speed_x: f32, eta_s: Option<u32> },
-    Done { out: PathBuf, bytes: u64, copied: bool },
+    Done { out: PathBuf, bytes: u64, copied: bool, archived: bool },
     Failed(String),
     Cancelled,
 }
@@ -27,6 +27,7 @@ pub(super) struct CompressJob {
     pub src: PathBuf,
     pub name: String,
     pub kind: media::ClipKind,
+    pub game: Option<String>,
     pub src_bytes: u64,
     pub dur: Option<f64>,
     pub status: JobStatus,
@@ -194,7 +195,7 @@ impl UiState {
                         let bytes = std::fs::metadata(&out).map_or(0, |m| m.len());
                         let _ = tx.send(WorkerMsg::BatchJobUpdate(
                             idx,
-                            JobStatus::Done { out, bytes, copied: false },
+                            JobStatus::Done { out, bytes, copied: false, archived: false },
                         ));
                     }
                     Err(e) => {
@@ -219,6 +220,7 @@ impl UiState {
                     src: c.path.clone(),
                     name: c.name(),
                     kind: c.kind,
+                    game: c.game.clone(),
                     src_bytes: c.bytes,
                     dur: c.len,
                     status: JobStatus::Pending,
@@ -341,12 +343,19 @@ impl UiState {
     }
 
     pub(super) fn mark_job_copied(&mut self, out_path: &Path) {
+        let mut to_archive: Vec<(PathBuf, Option<String>)> = Vec::new();
         for j in &mut self.compress_jobs {
-            if let JobStatus::Done { ref out, ref mut copied, .. } = j.status {
+            if let JobStatus::Done { ref out, ref mut copied, archived, .. } = j.status {
                 if out == out_path {
                     *copied = true;
+                    if j.kind == media::ClipKind::Cut && !archived {
+                        to_archive.push((j.src.clone(), j.game.clone()));
+                    }
                 }
             }
+        }
+        for (src, game) in to_archive {
+            self.maybe_archive_cut_clip(src, game);
         }
     }
 
@@ -820,10 +829,14 @@ impl UiState {
                     }
                     (*frac, WHITE, p.join(" · "), WHITE)
                 }
-                JobStatus::Done { bytes, .. } => (
+                JobStatus::Done { bytes, archived, .. } => (
                     1.0,
                     GREEN,
-                    format!("100% · {} -> {}", size_name(job.src_bytes), size_name(*bytes)),
+                    if *archived {
+                        format!("Archived · {} -> {}", size_name(job.src_bytes), size_name(*bytes))
+                    } else {
+                        format!("100% · {} -> {}", size_name(job.src_bytes), size_name(*bytes))
+                    },
                     GREEN,
                 ),
                 JobStatus::Failed(e) => (1.0, RED, format!("Failed: {e}"), RED),

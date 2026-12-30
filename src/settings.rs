@@ -233,6 +233,8 @@ pub struct Settings {
     pub cut_folder: PathBuf,
     /// Where Discord-compressed clips are saved. Empty = `<folder>/Compressed`.
     pub compressed_folder: PathBuf,
+    /// Optional custom archive folder (e.g. `/mnt/usb/Archive`) where finished cut clips are moved and browsed.
+    pub archive_folder: PathBuf,
     /// Last custom `(height, fps, quality)` settings made by the user, for toggling in Presets.
     pub custom_preset: Option<(u32, u32, u32)>,
     pub desktop_audio: bool,
@@ -294,6 +296,8 @@ pub struct Settings {
     pub confirm_dialogs: bool,
     /// Automatically add newly saved trimmed cuts to the Batch Compress queue.
     pub auto_queue_cuts: bool,
+    /// Automatically move the corresponding Cut clip into its game folder in Archive after compressing & copying.
+    pub auto_archive_cuts: bool,
     /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
     pub unread: bool,
 }
@@ -316,6 +320,7 @@ impl Default for Settings {
             folder: videos().join("Quantize"),
             cut_folder: PathBuf::new(),
             compressed_folder: PathBuf::new(),
+            archive_folder: PathBuf::new(),
             custom_preset: None,
             desktop_audio: true,
             mic: false,
@@ -355,6 +360,7 @@ impl Default for Settings {
             sidebar_wide: true,
             confirm_dialogs: true,
             auto_queue_cuts: true,
+            auto_archive_cuts: true,
             unread: false,
         }
     }
@@ -478,6 +484,7 @@ impl Settings {
                 ("folder", _) if !v.is_empty() => s.folder = PathBuf::from(v),
                 ("cut_folder", _) => s.cut_folder = PathBuf::from(v),
                 ("compressed_folder", _) => s.compressed_folder = PathBuf::from(v),
+                ("archive_folder", _) => s.archive_folder = PathBuf::from(v),
                 ("custom_preset", _) => {
                     let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if let [h, fps, q] = n[..] {
@@ -516,6 +523,7 @@ impl Settings {
                 ("sidebar_wide", _) => s.sidebar_wide = flag,
                 ("confirm_dialogs", _) => s.confirm_dialogs = flag,
                 ("auto_queue_cuts", _) => s.auto_queue_cuts = flag,
+                ("auto_archive_cuts", _) => s.auto_archive_cuts = flag,
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
                 _ => {}
             }
@@ -551,7 +559,7 @@ impl Settings {
             None => String::new(),
         };
         let text = format!(
-            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\nconfirm_dialogs={}\nauto_queue_cuts={}\naudio_tracks={}\n{}{}",
+            "clip_seconds={}\nfps={}\nheight={}\nquality={}\ncodec={}\nenc_preset={}\nhotkey_vk={}\nhotkey_mods={}\n{}record_vk={}\nrecord_mods={}\nlimit_gb={}\nfolder={}\ncut_folder={}\ncompressed_folder={}\narchive_folder={}\n{}desktop_audio={}\nmic={}\nmic_volume={}\npopup={}\nsound={}\nvolume={}\nsort={}\nname={}\ncolumn={}\ndiscord_mb={}\nupdates={}\nlog={}\ntold={}\nscreen={}\nsound_device={}\nmic_device={}\ndisk={}\non_game={}\ncorner={}\ndate={}\nfolders={}\ndiscord={}\nrestore_token={}\nui_scale={}\nsidebar={}\nsidebar_wide={}\nconfirm_dialogs={}\nauto_queue_cuts={}\nauto_archive_cuts={}\naudio_tracks={}\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -567,6 +575,7 @@ impl Settings {
             self.folder.display(),
             self.cut_folder.display(),
             self.compressed_folder.display(),
+            self.archive_folder.display(),
             custom_line,
             self.desktop_audio as u32,
             self.mic as u32,
@@ -596,6 +605,7 @@ impl Settings {
             self.sidebar_wide as u32,
             self.confirm_dialogs as u32,
             self.auto_queue_cuts as u32,
+            self.auto_archive_cuts as u32,
             self.audio_tracks,
             self.track_devices.iter().enumerate().map(|(i, t)| format!("track_{i}={t}\n")).collect::<String>(),
             self.games.iter().map(|g| format!("game={}|{}\n", g.0, g.1)).collect::<String>()
@@ -627,6 +637,11 @@ impl Settings {
         }
     }
 
+    /// Whether a custom archive folder is configured.
+    pub fn has_archive_folder(&self) -> bool {
+        !self.archive_folder.as_os_str().is_empty()
+    }
+
     /// Whether current `(height, fps, quality)` matches one of the built-in `PRESETS`.
     pub fn is_builtin_preset(&self) -> bool {
         PRESETS.iter().any(|&(_, _, h, fps, q)| (self.height, self.fps, self.quality) == (h, fps, q))
@@ -647,11 +662,11 @@ impl Settings {
         (a.updates, a.told, a.sort, a.column, a.log) = (new.updates, new.told.clone(), new.sort, new.column, new.log);
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
         (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
-        (a.cut_folder, a.compressed_folder, a.custom_preset) = (new.cut_folder.clone(), new.compressed_folder.clone(), new.custom_preset);
+        (a.cut_folder, a.compressed_folder, a.archive_folder, a.custom_preset) = (new.cut_folder.clone(), new.compressed_folder.clone(), new.archive_folder.clone(), new.custom_preset);
         a.restore_token = new.restore_token.clone();
         // This decides when the recorder runs, not how. See `Daemon::sync_recorder`.
         a.on_game = new.on_game;
-        (a.ui_scale, a.sidebar, a.sidebar_wide, a.confirm_dialogs, a.auto_queue_cuts) = (new.ui_scale, new.sidebar, new.sidebar_wide, new.confirm_dialogs, new.auto_queue_cuts);
+        (a.ui_scale, a.sidebar, a.sidebar_wide, a.confirm_dialogs, a.auto_queue_cuts, a.auto_archive_cuts) = (new.ui_scale, new.sidebar, new.sidebar_wide, new.confirm_dialogs, new.auto_queue_cuts, new.auto_archive_cuts);
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());

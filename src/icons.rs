@@ -5,6 +5,7 @@
 
 pub const ADJUSTMENTS_HORIZONTAL: &str = "M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 6l8 0 M16 6l4 0 M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 12l2 0 M10 12l10 0 M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M4 18l11 0 M19 18l1 0";
 pub const ALERT_TRIANGLE: &str = "M12 9v4 M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z M12 16h.01";
+pub const ARCHIVE: &str = "M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v0a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-10 M10 12l4 0";
 pub const ARROW_BACK_UP: &str = "M9 14l-4 -4l4 -4 M5 10h11a4 4 0 1 1 0 8h-1";
 pub const ARROW_FORWARD_UP: &str = "M15 14l4 -4l-4 -4 M19 10h-11a4 4 0 1 0 0 8h1";
 pub const ARROW_LEFT: &str = "M5 12l14 0 M5 12l6 6 M5 12l6 -6";

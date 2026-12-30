@@ -187,6 +187,138 @@ pub fn scan_library(raw_folder: &Path, cut_folder: &Path, compressed_folder: &Pa
     out
 }
 
+/// Fast metadata-only scan of an external/custom Archive folder (root + direct game subfolders).
+/// Never opens media files so large archives on USB drives load in milliseconds; thumbnails and
+/// durations stream in lazily as cards scroll into view.
+pub fn scan_archive(archive_folder: &Path) -> Vec<Clip> {
+    if archive_folder.as_os_str().is_empty() || !archive_folder.is_dir() {
+        return Vec::new();
+    }
+    let mut clips = scan_excluding(archive_folder, None, Some(ClipKind::Cut));
+    for c in &mut clips {
+        let game = c
+            .path
+            .parent()
+            .filter(|&p| p != archive_folder)
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| crate::games::of_clip(&c.path, archive_folder));
+        c.game = Some(game);
+    }
+    clips
+}
+
+fn norm_folder_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Resolve the destination game subfolder inside `archive_root` for a clip's game label:
+/// - Reuses an existing subfolder on exact case-insensitive match (e.g. `cs2` -> `CS2`)
+/// - Or normalized alphanumeric match (e.g. `R.E.P.O.` -> `R.E.P.O`, `Hollow Knight: Silksong` -> `Hollow Knight Silksong`)
+/// - For `Desktop`/unclassified clips, reuses existing `Desktop`, `-Misc`, or `Misc` if present before creating `Desktop`.
+pub fn resolve_archive_game_dir(archive_root: &Path, game: &str) -> PathBuf {
+    let clean = crate::settings::file_name(game.trim());
+    let target = if clean.is_empty() { crate::games::DESKTOP.to_string() } else { clean };
+    let target_low = target.to_lowercase();
+    let target_norm = norm_folder_key(&target);
+
+    let mut existing: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(archive_root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    existing.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    // 1. Exact case-insensitive match
+    if let Some((_, p)) = existing.iter().find(|(n, _)| n.to_lowercase() == target_low) {
+        return p.clone();
+    }
+    // 2. Normalized alphanumeric match (handles punctuation like `R.E.P.O.` vs `R.E.P.O`)
+    if !target_norm.is_empty() {
+        if let Some((_, p)) = existing.iter().find(|(n, _)| norm_folder_key(n) == target_norm) {
+            return p.clone();
+        }
+    }
+    // 3. Fallback for unclassified Desktop clips: prefer existing `-Misc` / `Misc` if present
+    if target.eq_ignore_ascii_case(crate::games::DESKTOP) {
+        if let Some((_, p)) = existing
+            .iter()
+            .find(|(n, _)| matches!(n.trim().to_lowercase().as_str(), "-misc" | "misc" | "other"))
+        {
+            return p.clone();
+        }
+    }
+    archive_root.join(target)
+}
+
+/// Safely move a file, supporting cross-filesystem moves (e.g. local disk -> USB mount) via
+/// temp copy + sync + size verification + atomic rename before removing the source.
+pub fn move_file_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let src_len = std::fs::metadata(src)?.len();
+    let stem = dst.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let tmp = dst.with_file_name(format!(".{stem}.quantize-move-{}.part", std::process::id()));
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut r = std::fs::File::open(src)?;
+        let mut w = std::fs::File::create(&tmp)?;
+        let copied = std::io::copy(&mut r, &mut w)?;
+        w.sync_all()?;
+        if copied != src_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("incomplete copy ({copied} != {src_len} bytes)"),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::remove_file(src)?;
+    Ok(())
+}
+
+/// Move a finished Cut clip into the matching game folder under `archive_root`.
+pub fn archive_cut_clip(src: &Path, archive_root: &Path, game: &str) -> Result<PathBuf, String> {
+    if !src.is_file() {
+        return Err("source clip no longer exists".into());
+    }
+    if archive_root.as_os_str().is_empty() || !archive_root.is_dir() {
+        return Err(format!("archive folder unavailable ({})", archive_root.display()));
+    }
+    let dest_dir = resolve_archive_game_dir(archive_root, game);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
+
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let mut dst = dest_dir.join(format!("{stem}.{ext}"));
+    let mut i = 2u32;
+    while dst.exists() {
+        dst = dest_dir.join(format!("{stem} {i}.{ext}"));
+        i += 1;
+    }
+    move_file_safe(src, &dst).map_err(|e| format!("failed moving to archive: {e}"))?;
+    Ok(dst)
+}
+
 /// Fast metadata-only fingerprint of all video files in the raw & cut library folders.
 /// Never opens video files; used by the background watcher to detect new/changed/removed clips cheaply.
 pub fn library_fingerprint(raw_folder: &Path, cut_folder: &Path, compressed_folder: &Path) -> u64 {

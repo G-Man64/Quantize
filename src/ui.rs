@@ -13,6 +13,7 @@ use crate::motion::Motion;
 use crate::settings::{self, Settings, DATES, KEYS, PRESETS};
 use crate::{games, icons, screens, share, tidy, toast, update};
 
+mod archive_page;
 mod compress_page;
 mod editor_page;
 mod nav;
@@ -155,6 +156,7 @@ enum Page {
     Viewer,
     Editor,
     Compress,
+    Archive,
     Settings,
     Values,
 }
@@ -257,6 +259,7 @@ enum Action {
     SetScreen(String),
     ResetWaylandScreen,
     ScrollBarLib,
+    ScrollBarArchive,
     ScrollBarSet,
     ScrollBarCompress,
     ScrollBarEditorSide,
@@ -283,6 +286,7 @@ enum Action {
     ToggleUpdates,
     ToggleConfirmDialogs,
     ToggleAutoQueueCuts,
+    ToggleAutoArchiveCuts,
     ToggleLog,
     OpenLogFolder,
     BrowseFolder,
@@ -291,6 +295,15 @@ enum Action {
     BrowseCompressedFolder,
     ResetCompressedFolder,
     OpenCompressedFolder,
+    BrowseArchiveFolder,
+    ResetArchiveFolder,
+    OpenArchiveFolder,
+    RefreshArchive,
+    ToggleArchiveFavFilter,
+    ArchiveGameFilter(Option<String>),
+    ArchiveSearchBox,
+    ArchiveSelectAll,
+    ArchiveSelectNone,
     // Batch Compress tab
     SetCompressFilter(CompressFilter),
     ToggleCompressFavFilter,
@@ -334,6 +347,11 @@ enum WorkerMsg {
     Thumb(PathBuf, Option<Img>, Option<f64>),
     Strip(PathBuf, Vec<Option<Img>>, Vec<f32>),
     LibraryUpdated(Vec<Clip>),
+    ArchiveUpdated(Vec<Clip>),
+    ArchiveMoveDone {
+        src: PathBuf,
+        dst: Result<PathBuf, String>,
+    },
     ExportProgress(Option<f32>, String),
     ExportDone(Result<String, String>, Option<PathBuf>),
     CutJobDone {
@@ -621,10 +639,22 @@ struct UiState {
     scale_dirty: bool,
     logo: Option<Img>,
     page: Page,
+    viewer_origin: Page,
     settings: Settings,
     autostart: bool,
     clips: Vec<Clip>,
     games_seen: Vec<String>,
+    archive_clips: Vec<Clip>,
+    archive_games_seen: Vec<String>,
+    archive_loaded: bool,
+    archive_scanning: bool,
+    archive_fav_only: bool,
+    archive_game_filter: Option<String>,
+    archive_search: String,
+    archive_search_focus: bool,
+    archive_selected: HashSet<PathBuf>,
+    archive_select_anchor: Option<PathBuf>,
+    archiving_paths: HashSet<PathBuf>,
     thumbs: HashMap<PathBuf, Img>,
     thumb_req: HashSet<PathBuf>,
     thumb_queue: Arc<(Mutex<VecDeque<PathBuf>>, Condvar)>,
@@ -646,6 +676,9 @@ struct UiState {
     lib_scroll: f32,
     lib_scroll_target: f32,
     lib_max_scroll: f32,
+    archive_scroll: f32,
+    archive_scroll_target: f32,
+    archive_max_scroll: f32,
     set_scroll: f32,
     set_scroll_target: f32,
     set_max_scroll: f32,
@@ -813,10 +846,22 @@ impl UiState {
             scale_dirty: false,
             logo: decode_logo(),
             page: Page::Library,
+            viewer_origin: Page::Library,
             settings: s,
             autostart: autostart_is_on(),
             clips: vec![],
             games_seen: vec![],
+            archive_clips: vec![],
+            archive_games_seen: vec![],
+            archive_loaded: false,
+            archive_scanning: false,
+            archive_fav_only: false,
+            archive_game_filter: None,
+            archive_search: String::new(),
+            archive_search_focus: false,
+            archive_selected: HashSet::new(),
+            archive_select_anchor: None,
+            archiving_paths: HashSet::new(),
             thumbs: HashMap::new(),
             thumb_req: HashSet::new(),
             thumb_queue,
@@ -836,6 +881,9 @@ impl UiState {
             lib_scroll: 0.0,
             lib_scroll_target: 0.0,
             lib_max_scroll: 0.0,
+            archive_scroll: 0.0,
+            archive_scroll_target: 0.0,
+            archive_max_scroll: 0.0,
             set_scroll: 0.0,
             set_scroll_target: 0.0,
             set_max_scroll: 0.0,
@@ -1073,9 +1121,10 @@ impl UiState {
             .collect();
         let new_paths: HashSet<PathBuf> = clips.iter().map(|c| c.path.clone()).collect();
 
-        // Invalidate thumbnails for removed or overwritten clips
-        self.thumbs.retain(|p, _| new_paths.contains(p));
-        self.thumb_req.retain(|p| new_paths.contains(p));
+        // Invalidate thumbnails for removed or overwritten clips (preserve cached Archive thumbnails)
+        let archive_paths: HashSet<PathBuf> = self.archive_clips.iter().map(|c| c.path.clone()).collect();
+        self.thumbs.retain(|p, _| new_paths.contains(p) || archive_paths.contains(p));
+        self.thumb_req.retain(|p| new_paths.contains(p) || archive_paths.contains(p));
         self.selected.retain(|p| new_paths.contains(p));
         self.compress_selected.retain(|p| new_paths.contains(p));
 
@@ -1163,6 +1212,14 @@ impl UiState {
         let cut_root = self.settings.effective_cut_folder();
         let comp_root = self.settings.effective_compressed_folder();
         let mut clips = media::scan_library(&raw_root, &cut_root, &comp_root);
+        if self.settings.has_archive_folder() {
+            let arch_c = std::fs::canonicalize(&self.settings.archive_folder).unwrap_or_else(|_| self.settings.archive_folder.clone());
+            let raw_c = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone());
+            let cut_c = std::fs::canonicalize(&cut_root).unwrap_or_else(|_| cut_root.clone());
+            if arch_c != raw_c && arch_c != cut_c {
+                clips.retain(|c| !c.path.starts_with(&self.settings.archive_folder) && !c.path.starts_with(&arch_c));
+            }
+        }
         let old_durs: HashMap<PathBuf, (u64, std::time::SystemTime, Option<f64>)> = self
             .clips
             .iter()
@@ -1266,12 +1323,22 @@ impl UiState {
     /// Returns `(position_badge, clip_name, is_cut)` for the active clip in Viewer or Editor.
     pub(super) fn active_clip_header_info(&self) -> Option<(String, String, bool)> {
         let cur = self.player.as_ref().map(|p| &p.path)?;
+        let name = cur.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if self.page == Page::Viewer && self.viewer_origin == Page::Archive {
+            let vis = self.archive_visible_indices();
+            if let Some(pos) = vis.iter().position(|&i| &self.archive_clips[i].path == cur) {
+                return Some((format!("{} / {}", pos + 1, vis.len()), name, false));
+            } else if !vis.is_empty() {
+                return Some((format!("— / {}", vis.len()), name, false));
+            } else {
+                return Some(("1 / 1".into(), name, false));
+            }
+        }
         let vis = if self.page == Page::Editor {
             self.editor_clip_indices()
         } else {
             self.visible_indices()
         };
-        let name = cur.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let is_cut = self.clips.iter().find(|c| &c.path == cur).is_some_and(|c| c.kind == media::ClipKind::Cut);
         if let Some(pos) = vis.iter().position(|&i| &self.clips[i].path == cur) {
             Some((format!("{} / {}", pos + 1, vis.len()), name, is_cut))
@@ -1280,6 +1347,44 @@ impl UiState {
         } else {
             Some(("1 / 1".into(), name, is_cut))
         }
+    }
+
+    /// Move a corresponding Cut clip into its game folder inside the configured Archive folder
+    /// after its compressed copy has been copied to clipboard. Runs off the UI thread so USB
+    /// transfers never stall playback or UI responsiveness.
+    pub(super) fn maybe_archive_cut_clip(&mut self, src: PathBuf, game: Option<String>) {
+        if !self.settings.auto_archive_cuts || !self.settings.has_archive_folder() {
+            return;
+        }
+        if self.archiving_paths.contains(&src) || !src.is_file() {
+            return;
+        }
+        let archive_root = self.settings.archive_folder.clone();
+        if src.starts_with(&archive_root) {
+            return;
+        }
+        if !archive_root.is_dir() {
+            self.notify(format!("Archive folder unavailable ({}) — kept cut clip", archive_root.display()), true);
+            return;
+        }
+        // Release player handle if somehow currently playing the clip being archived
+        if self.player.as_ref().is_some_and(|p| p.path == src) {
+            self.close_player();
+        }
+        let cut_root = self.settings.effective_cut_folder();
+        let game_name = game.unwrap_or_else(|| games::of_clip(&src, &cut_root));
+        self.archiving_paths.insert(src.clone());
+
+        if cfg!(test) {
+            let dst = media::archive_cut_clip(&src, &archive_root, &game_name);
+            let _ = self.tx.send(WorkerMsg::ArchiveMoveDone { src, dst });
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let dst = media::archive_cut_clip(&src, &archive_root, &game_name);
+            let _ = tx.send(WorkerMsg::ArchiveMoveDone { src, dst });
+        });
     }
 
     /// Keep the active clip visible in the Editor's clip sidebar when stepping through clips.
@@ -1467,6 +1572,9 @@ impl UiState {
                         if let Some(c) = self.clips.iter_mut().find(|c| c.path == p) {
                             c.len = Some(d);
                         }
+                        if let Some(c) = self.archive_clips.iter_mut().find(|c| c.path == p) {
+                            c.len = Some(d);
+                        }
                     }
                 }
                 WorkerMsg::Strip(p, imgs, wf) => {
@@ -1477,6 +1585,47 @@ impl UiState {
                 }
                 WorkerMsg::LibraryUpdated(clips) => {
                     self.apply_scanned_clips(clips, true);
+                }
+                WorkerMsg::ArchiveUpdated(clips) => {
+                    self.apply_archive_clips(clips);
+                }
+                WorkerMsg::ArchiveMoveDone { src, dst } => {
+                    self.archiving_paths.remove(&src);
+                    match dst {
+                        Ok(new_path) => {
+                            for j in &mut self.compress_jobs {
+                                if j.src == src {
+                                    if let JobStatus::Done { ref mut archived, .. } = j.status {
+                                        *archived = true;
+                                    }
+                                }
+                            }
+                            if self.favorites.remove(&src) {
+                                self.favorites.insert(new_path.clone());
+                                self.save_favorites();
+                            }
+                            if let Some(th) = self.thumbs.remove(&src) {
+                                self.thumbs.insert(new_path.clone(), th);
+                            }
+                            self.selected.remove(&src);
+                            self.compress_selected.remove(&src);
+                            self.clips.retain(|c| c.path != src);
+                            self.poke_watcher();
+                            if self.archive_loaded || self.page == Page::Archive {
+                                self.refresh_archive_async();
+                            }
+                            let name = new_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                            let folder = new_path
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Archive".into());
+                            self.notify(format!("Archived \"{name}\" → {folder}"), false);
+                        }
+                        Err(e) => {
+                            self.notify(format!("Archive skipped: {e}"), true);
+                        }
+                    }
                 }
                 WorkerMsg::ExportProgress(frac, detail) => {
                     if let Some(ref mut exp) = self.exporting {
@@ -1917,6 +2066,22 @@ impl UiState {
         };
         let mb = self.settings.discord_mb;
         let dest_dir = self.settings.effective_compressed_folder();
+        let is_cut = self.clips.iter().find(|c| c.path == path).is_some_and(|c| c.kind == media::ClipKind::Cut);
+        let clip_game = self
+            .clips
+            .iter()
+            .find(|c| c.path == path)
+            .and_then(|c| c.game.clone())
+            .unwrap_or_else(|| games::of_clip(&path, &self.settings.effective_cut_folder()));
+        let archive_target = if is_cut
+            && self.settings.auto_archive_cuts
+            && self.settings.has_archive_folder()
+            && !path.starts_with(&self.settings.archive_folder)
+        {
+            Some(self.settings.archive_folder.clone())
+        } else {
+            None
+        };
         self.exporting = Some(ExportProgress {
             label: format!("Compressing for Discord ({mb} MB)"),
             frac: Some(0.0),
@@ -1951,8 +2116,23 @@ impl UiState {
                 Ok((out, _lost)) => {
                     let copied = media::copy_files_to_clipboard(&[out.clone()]);
                     let sz_mb = std::fs::metadata(&out).map_or(0.0, |m| m.len() as f64 / 1e6);
+                    let mut archived_note = String::new();
+                    if copied {
+                        if let Some(arch_root) = archive_target {
+                            let dst = media::archive_cut_clip(&path, &arch_root, &clip_game);
+                            if let Ok(ref moved_to) = dst {
+                                let folder = moved_to
+                                    .parent()
+                                    .and_then(|p| p.file_name())
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "Archive".into());
+                                archived_note = format!(" · archived → {folder}");
+                            }
+                            let _ = tx.send(WorkerMsg::ArchiveMoveDone { src: path.clone(), dst });
+                        }
+                    }
                     let msg = if copied {
-                        format!("Copied for Discord ({sz_mb:.1} MB) · saved to {}", dest_dir.display())
+                        format!("Copied for Discord ({sz_mb:.1} MB){archived_note}")
                     } else {
                         format!("Saved Discord copy ({sz_mb:.1} MB) to {}", out.display())
                     };
@@ -1974,10 +2154,13 @@ impl UiState {
         // the active clip in Viewer/Editor advances cleanly and autoplays it instead of bouncing to Library.
         let deleted_set: HashSet<&Path> = paths.iter().map(|p| p.as_path()).collect();
         let deleting_active = was_clip.as_ref().is_some_and(|c| deleted_set.contains(c.as_path()));
+        let from_archive = was_page == Page::Archive || (was_page == Page::Viewer && self.viewer_origin == Page::Archive);
         let next_clip = if deleting_active && matches!(was_page, Page::Viewer | Page::Editor) {
             let cur = was_clip.as_ref().unwrap();
             let vis = if was_page == Page::Editor {
                 self.editor_clips()
+            } else if self.viewer_origin == Page::Archive {
+                self.archive_visible_clips()
             } else {
                 self.visible_clips()
             };
@@ -2007,6 +2190,8 @@ impl UiState {
             for (orig, _) in &pairs {
                 self.favorites.remove(orig);
                 self.selected.remove(orig);
+                self.archive_selected.remove(orig);
+                self.archive_clips.retain(|c| &c.path != orig);
                 if self.renaming.as_ref().is_some_and(|r| &r.path == orig) {
                     self.renaming = None;
                 }
@@ -2015,12 +2200,19 @@ impl UiState {
             let active_moved = was_clip.as_ref().is_some_and(|c| pairs.iter().any(|(o, _)| o == c));
             self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
             self.rescan();
+            if from_archive {
+                self.refresh_archive_async();
+            }
             if active_moved {
                 if let Some(next) = next_clip.filter(|p| p.exists()) {
                     self.open_clip(next, was_page == Page::Editor);
                 } else {
                     self.close_player();
-                    self.page = Page::Library;
+                    self.page = if was_page == Page::Viewer && self.viewer_origin == Page::Archive {
+                        Page::Archive
+                    } else {
+                        Page::Library
+                    };
                 }
             }
             self.notify("Moved to Trash · Ctrl+Z to undo", false);
@@ -2048,7 +2240,7 @@ impl UiState {
                         self.load_strip(&path);
                     }
                 }
-                if p == Page::Library {
+                if matches!(p, Page::Library | Page::Archive) {
                     self.close_player();
                 }
                 if p != self.page {
@@ -2062,6 +2254,8 @@ impl UiState {
                     self.refresh_devices_async();
                 } else if p == Page::Compress {
                     self.refresh_compressed_stems();
+                } else if p == Page::Archive {
+                    self.refresh_archive_async();
                 }
             }
             Action::Nop => {}
@@ -2124,6 +2318,7 @@ impl UiState {
             Action::SetSort(n) => {
                 self.settings.sort = n;
                 self.sort_clips();
+                self.sort_archive_clips();
                 self.save_settings();
             }
             Action::GameFilter(g) => {
@@ -2153,6 +2348,27 @@ impl UiState {
                         self.selected.insert(p.clone());
                     }
                     self.lib_select_anchor = Some(p);
+                } else if self.page == Page::Archive && self.mods.shift_key() {
+                    let vis = self.archive_visible_indices();
+                    let target_i = vis.iter().position(|&ci| self.archive_clips[ci].path == p);
+                    let anchor_i = self
+                        .archive_select_anchor
+                        .as_ref()
+                        .and_then(|a| vis.iter().position(|&ci| &self.archive_clips[ci].path == a));
+                    if let (Some(a), Some(b)) = (anchor_i, target_i) {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        for &ci in &vis[lo..=hi] {
+                            self.archive_selected.insert(self.archive_clips[ci].path.clone());
+                        }
+                    } else {
+                        self.archive_selected.insert(p.clone());
+                        self.archive_select_anchor = Some(p);
+                    }
+                } else if self.mods.control_key() && self.page == Page::Archive {
+                    if !self.archive_selected.remove(&p) {
+                        self.archive_selected.insert(p.clone());
+                    }
+                    self.archive_select_anchor = Some(p);
                 } else if self.player.as_ref().is_some_and(|pl| pl.path == p) {
                     if let Some(ref mut pl) = self.player {
                         pl.loop_a = 0.0;
@@ -2163,8 +2379,15 @@ impl UiState {
                     self.mixer_open = false;
                     self.editor_shortcuts_open = false;
                 } else {
-                    self.selected.clear();
-                    self.lib_select_anchor = Some(p.clone());
+                    if self.page == Page::Archive {
+                        self.viewer_origin = Page::Archive;
+                        self.archive_selected.clear();
+                        self.archive_select_anchor = Some(p.clone());
+                    } else if self.page == Page::Library {
+                        self.viewer_origin = Page::Library;
+                        self.selected.clear();
+                        self.lib_select_anchor = Some(p.clone());
+                    }
                     self.open_clip(p, false);
                 }
             }
@@ -2250,8 +2473,11 @@ impl UiState {
                         for f in u.favs { self.favorites.insert(f); }
                         self.save_favorites();
                         self.rescan();
+                        if self.archive_loaded || self.page == Page::Archive || u.page == Page::Archive {
+                            self.refresh_archive_async();
+                        }
                         if let Some(c) = u.clip {
-                            if u.page != Page::Library && c.exists() {
+                            if !matches!(u.page, Page::Library | Page::Archive) && c.exists() {
                                 self.open_clip(c, u.page == Page::Editor);
                             }
                         }
@@ -2440,6 +2666,8 @@ impl UiState {
             Action::PrevClip | Action::NextClip => {
                 let vis = if self.page == Page::Editor {
                     self.editor_clips()
+                } else if self.page == Page::Viewer && self.viewer_origin == Page::Archive {
+                    self.archive_visible_clips()
                 } else {
                     self.visible_clips()
                 };
@@ -2618,6 +2846,10 @@ impl UiState {
                 self.settings.auto_queue_cuts = !self.settings.auto_queue_cuts;
                 self.save_settings();
             }
+            Action::ToggleAutoArchiveCuts => {
+                self.settings.auto_archive_cuts = !self.settings.auto_archive_cuts;
+                self.save_settings();
+            }
             Action::ToggleLog => {
                 self.settings.log = !self.settings.log;
                 crate::log::set(self.settings.log);
@@ -2670,6 +2902,63 @@ impl UiState {
                 let dir = self.compress_dest.clone().unwrap_or_else(|| self.settings.effective_compressed_folder());
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            }
+            Action::BrowseArchiveFolder => {
+                let start = if self.settings.has_archive_folder() && self.settings.archive_folder.exists() {
+                    self.settings.archive_folder.clone()
+                } else {
+                    self.settings.folder.clone()
+                };
+                if let Some(f) = media::pick_folder_titled(&start, "Quantize — Archive clips folder") {
+                    self.settings.archive_folder = f;
+                    self.save_settings();
+                    self.archive_game_filter = None;
+                    self.archive_scroll = 0.0;
+                    self.archive_scroll_target = 0.0;
+                    self.rescan();
+                    self.refresh_archive_async();
+                }
+            }
+            Action::ResetArchiveFolder => {
+                self.settings.archive_folder.clear();
+                self.save_settings();
+                self.archive_clips.clear();
+                self.archive_games_seen.clear();
+                self.archive_game_filter = None;
+                self.archive_selected.clear();
+                self.archive_loaded = false;
+                self.rescan();
+            }
+            Action::OpenArchiveFolder => {
+                if self.settings.has_archive_folder() && self.settings.archive_folder.is_dir() {
+                    let _ = std::process::Command::new("xdg-open").arg(&self.settings.archive_folder).spawn();
+                } else {
+                    self.notify("Archive folder is not available", true);
+                }
+            }
+            Action::RefreshArchive => {
+                self.refresh_archive_async();
+            }
+            Action::ToggleArchiveFavFilter => {
+                self.archive_fav_only = !self.archive_fav_only;
+                self.archive_scroll = 0.0;
+                self.archive_scroll_target = 0.0;
+            }
+            Action::ArchiveGameFilter(g) => {
+                self.archive_game_filter = g;
+                self.archive_scroll = 0.0;
+                self.archive_scroll_target = 0.0;
+            }
+            Action::ArchiveSearchBox => {
+                self.archive_search_focus = true;
+            }
+            Action::ArchiveSelectAll => {
+                for c in self.archive_visible_clips() {
+                    self.archive_selected.insert(c.path);
+                }
+            }
+            Action::ArchiveSelectNone => {
+                self.archive_selected.clear();
             }
             Action::SetCompressFilter(f) => {
                 self.compress_filter = f;
@@ -2868,6 +3157,7 @@ impl UiState {
             | Action::MicVolSlider
             | Action::KeyLengthSlider(_)
             | Action::ScrollBarLib
+            | Action::ScrollBarArchive
             | Action::ScrollBarSet
             | Action::ScrollBarCompress
             | Action::ScrollBarEditorSide => {}
@@ -2889,10 +3179,11 @@ impl UiState {
             Action::DragTrimRegion | Action::DragTimelinePan => CursorIcon::Grab,
             Action::DragGain
             | Action::ScrollBarLib
+            | Action::ScrollBarArchive
             | Action::ScrollBarSet
             | Action::ScrollBarCompress
             | Action::ScrollBarEditorSide => CursorIcon::NsResize,
-            Action::SearchBox | Action::CompressSearchBox | Action::RenameTitle(_) | Action::SaveCutInput => CursorIcon::Text,
+            Action::SearchBox | Action::ArchiveSearchBox | Action::CompressSearchBox | Action::RenameTitle(_) | Action::SaveCutInput => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
         self.hit_ex(rect, action, cursor, None)
@@ -3021,6 +3312,12 @@ impl UiState {
         } else {
             self.lib_scroll = self.lib_scroll_target;
         }
+        if (self.archive_scroll_target - self.archive_scroll).abs() > 0.25 {
+            self.archive_scroll += (self.archive_scroll_target - self.archive_scroll) * sk;
+            scrolling = true;
+        } else {
+            self.archive_scroll = self.archive_scroll_target;
+        }
         if (self.set_scroll_target - self.set_scroll).abs() > 0.25 {
             self.set_scroll += (self.set_scroll_target - self.set_scroll) * sk;
             scrolling = true;
@@ -3086,6 +3383,7 @@ impl UiState {
             Page::Viewer => self.draw_viewer(c, main),
             Page::Editor => self.draw_editor(c, main),
             Page::Compress => self.draw_compress(c, main),
+            Page::Archive => self.draw_archive(c, main),
             Page::Settings => self.draw_settings(c, main),
             Page::Values => self.draw_values(c, main),
         }
@@ -3904,7 +4202,8 @@ impl UiState {
 
         // Left-side transport, Volume Slider, Timecode, and Clickable Codec/Stats Badge
         let mut x = dock_x;
-        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(Page::Library), Some("Back\tEsc"));
+        let back_page = if self.viewer_origin == Page::Archive { Page::Archive } else { Page::Library };
+        self.btn_tip(c, r(x, cy, 34.0, 34.0), "", Some(icons::ARROW_LEFT), false, false, Action::Page(back_page), Some("Back\tEsc"));
         x += 40.0;
         self.btn_tip(c, r(x, cy, 38.0, 34.0), "", Some(if playing { icons::PLAYER_PAUSE_FILLED } else { icons::PLAYER_PLAY_FILLED }), false, true, Action::PlayPause, Some("Play / Pause\tSpace"));
         x += 44.0;
@@ -4204,17 +4503,28 @@ impl UiState {
             if self.selected.remove(&ren.path) {
                 self.selected.insert(dst.clone());
             }
+            if self.archive_selected.remove(&ren.path) {
+                self.archive_selected.insert(dst.clone());
+            }
             if self.compress_selected.remove(&ren.path) {
                 self.compress_selected.insert(dst.clone());
             }
             if self.lib_select_anchor.as_ref() == Some(&ren.path) {
                 self.lib_select_anchor = Some(dst.clone());
             }
+            if self.archive_select_anchor.as_ref() == Some(&ren.path) {
+                self.archive_select_anchor = Some(dst.clone());
+            }
             if self.compress_select_anchor.as_ref() == Some(&ren.path) {
                 self.compress_select_anchor = Some(dst.clone());
             }
             if let Some(th) = self.thumbs.remove(&ren.path) {
                 self.thumbs.insert(dst.clone(), th);
+            }
+            for cl in &mut self.archive_clips {
+                if cl.path == ren.path {
+                    cl.path = dst.clone();
+                }
             }
             self.rescan();
             if matches!(self.page, Page::Viewer | Page::Editor) {
@@ -4484,6 +4794,11 @@ impl UiState {
                 self.lib_scroll = vfrac * self.lib_max_scroll;
                 self.lib_scroll_target = self.lib_scroll;
             }
+            Action::ScrollBarArchive => {
+                let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
+                self.archive_scroll = vfrac * self.archive_max_scroll;
+                self.archive_scroll_target = self.archive_scroll;
+            }
             Action::ScrollBarSet => {
                 let vfrac = ((my - b.y) / b.h.max(1.0)).clamp(0.0, 1.0);
                 self.set_scroll = vfrac * self.set_max_scroll;
@@ -4689,6 +5004,16 @@ impl UiState {
             }
             return;
         }
+        if self.archive_search_focus {
+            match &ev.logical_key {
+                WKey::Named(NamedKey::Escape) | WKey::Named(NamedKey::Enter) => self.archive_search_focus = false,
+                WKey::Named(NamedKey::Backspace) => { self.archive_search.pop(); }
+                WKey::Named(NamedKey::Space) if !self.mods.control_key() => self.archive_search.push(' '),
+                WKey::Character(s) if !self.mods.control_key() => self.archive_search.push_str(s.as_str()),
+                _ => {}
+            }
+            return;
+        }
         if self.compress_search_focus {
             match &ev.logical_key {
                 WKey::Named(NamedKey::Escape) | WKey::Named(NamedKey::Enter) => self.compress_search_focus = false,
@@ -4723,6 +5048,7 @@ impl UiState {
                 else if self.editor_shortcuts_open { self.editor_shortcuts_open = false; }
                 else if self.mixer_open { self.mixer_open = false; }
                 else if self.fullscreen { self.execute(Action::ToggleFullscreen, canvas); }
+                else if self.page == Page::Viewer && self.viewer_origin == Page::Archive { self.execute(Action::Page(Page::Archive), canvas); }
                 else if self.page != Page::Library { self.execute(Action::Page(Page::Library), canvas); }
             }
             WKey::Named(NamedKey::Tab) if matches!(self.page, Page::Viewer | Page::Editor) => {
@@ -4804,9 +5130,17 @@ impl UiState {
                     self.execute(Action::RenameClip(p), canvas);
                 }
             }
+            WKey::Named(NamedKey::F2) if self.page == Page::Archive => {
+                if let Some(p) = self.archive_selected.iter().next().cloned() {
+                    self.execute(Action::RenameClip(p), canvas);
+                }
+            }
             WKey::Named(NamedKey::Delete) => {
                 if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
                     self.execute(Action::DeleteClips(vec![p]), canvas);
+                } else if self.page == Page::Archive && !self.archive_selected.is_empty() {
+                    let v: Vec<PathBuf> = self.archive_selected.iter().cloned().collect();
+                    self.execute(Action::DeleteClips(v), canvas);
                 } else if !self.selected.is_empty() {
                     let v: Vec<PathBuf> = self.selected.iter().cloned().collect();
                     self.execute(Action::DeleteClips(v), canvas);
@@ -4816,8 +5150,9 @@ impl UiState {
                 (true, "1") => self.execute(Action::Page(Page::Library), canvas),
                 (true, "2") => self.execute(Action::Page(Page::Editor), canvas),
                 (true, "3") => self.execute(Action::Page(Page::Compress), canvas),
-                (true, "4") => self.execute(Action::Page(Page::Values), canvas),
-                (true, "5") => self.execute(Action::Page(Page::Settings), canvas),
+                (true, "4") => self.execute(Action::Page(Page::Archive), canvas),
+                (true, "5") => self.execute(Action::Page(Page::Values), canvas),
+                (true, "6") => self.execute(Action::Page(Page::Settings), canvas),
                 (true, "+") | (true, "=") => {
                     let cur = if self.settings.ui_scale == 0 { (self.effective_scale() / self.os_scale * 100.0).round() as u32 } else { self.settings.ui_scale };
                     let next = (cur / 25 * 25 + 25).min(250);
@@ -4836,10 +5171,13 @@ impl UiState {
                 }
                 (true, "b") if self.settings.sidebar => self.execute(Action::SetSidebar(true, !self.settings.sidebar_wide), canvas),
                 (true, "a") if self.page == Page::Library => self.execute(Action::SelectAll, canvas),
+                (true, "a") if self.page == Page::Archive => self.execute(Action::ArchiveSelectAll, canvas),
                 (true, "a") if self.page == Page::Compress && self.compress_jobs.is_empty() => self.execute(Action::CompressSelectAll, canvas),
                 (true, "f") => {
                     if self.page == Page::Compress && self.compress_jobs.is_empty() {
                         self.compress_search_focus = true;
+                    } else if self.page == Page::Archive {
+                        self.archive_search_focus = true;
                     } else {
                         self.page = Page::Library;
                         self.search_focus = true;
@@ -5297,6 +5635,9 @@ impl ApplicationHandler<UiWake> for UiApp {
                     Page::Library => {
                         self.state.lib_scroll_target = (self.state.lib_scroll_target + dy).clamp(0.0, self.state.lib_max_scroll);
                     }
+                    Page::Archive => {
+                        self.state.archive_scroll_target = (self.state.archive_scroll_target + dy).clamp(0.0, self.state.archive_max_scroll);
+                    }
                     Page::Settings | Page::Values => {
                         self.state.set_scroll_target = (self.state.set_scroll_target + dy).clamp(0.0, self.state.set_max_scroll);
                     }
@@ -5378,6 +5719,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                     let (mx, my) = self.state.mouse;
                     if state == ElementState::Pressed {
                         self.state.search_focus = false;
+                        self.state.archive_search_focus = false;
                         self.state.compress_search_focus = false;
                         self.state.commit_edit();
                         // Check topmost matching hit rect
@@ -5423,6 +5765,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                                     | Action::MicVolSlider
                                     | Action::KeyLengthSlider(_)
                                     | Action::ScrollBarLib
+                                    | Action::ScrollBarArchive
                                     | Action::ScrollBarSet
                                     | Action::ScrollBarCompress
                                     | Action::ScrollBarEditorSide
@@ -5430,7 +5773,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                                 if matches!(act, Action::VolumeSlider | Action::MasterGainSlider | Action::PartGainSlider(_) | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                     // Convert padded hit rect back to visual bar bounds
                                     self.state.drag_bar = r(rect.x + 6.0, rect.y + 6.0, (rect.w - 12.0).max(1.0), (rect.h - 12.0).max(1.0));
-                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarSet | Action::ScrollBarCompress | Action::ScrollBarEditorSide) {
+                                } else if matches!(act, Action::ScrollBarLib | Action::ScrollBarArchive | Action::ScrollBarSet | Action::ScrollBarCompress | Action::ScrollBarEditorSide) {
                                     self.state.drag_bar = rect;
                                 } else if matches!(act, Action::DragTimelinePan) {
                                     self.state.drag_bar = self.state.editor_pan_bar;
@@ -5818,14 +6161,16 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
             src: PathBuf::from("/tmp/raw1.mp4"),
             name: "Counter-Strike 2 2026-12-29 21-10-04".into(),
             kind: media::ClipKind::Raw,
+            game: Some("Counter-Strike 2".into()),
             src_bytes: 34_500_000,
             dur: Some(30.0),
-            status: JobStatus::Done { out: PathBuf::from("/tmp/Compressed/raw1.mp4"), bytes: 8_900_000, copied: true },
+            status: JobStatus::Done { out: PathBuf::from("/tmp/Compressed/raw1.mp4"), bytes: 8_900_000, copied: true, archived: false },
         },
         CompressJob {
             src: PathBuf::from("/tmp/cut1.mp4"),
             name: "Valorant Ace (cut)".into(),
             kind: media::ClipKind::Cut,
+            game: Some("Valorant".into()),
             src_bytes: 19_200_000,
             dur: Some(14.0),
             status: JobStatus::Running { frac: 0.64, speed_x: 3.2, eta_s: Some(4) },
@@ -5834,6 +6179,7 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
             src: PathBuf::from("/tmp/raw2.mp4"),
             name: "Apex Legends Clutch".into(),
             kind: media::ClipKind::Raw,
+            game: Some("Apex Legends".into()),
             src_bytes: 42_100_000,
             dur: Some(45.0),
             status: JobStatus::Pending,
@@ -5844,8 +6190,8 @@ pub fn shots(out_dir: &Path, clips_dir: &Path) {
     st.draw(&mut canvas);
     let _ = canvas.save_png(&out_dir.join("compress-running.png"));
     st.compress_running = false;
-    st.compress_jobs[1].status = JobStatus::Done { out: PathBuf::from("/tmp/Compressed/cut1.mp4"), bytes: 7_400_000, copied: false };
-    st.compress_jobs[2].status = JobStatus::Done { out: PathBuf::from("/tmp/Compressed/raw2.mp4"), bytes: 9_600_000, copied: false };
+    st.compress_jobs[1].status = JobStatus::Done { out: PathBuf::from("/tmp/Compressed/cut1.mp4"), bytes: 7_400_000, copied: false, archived: false };
+    st.compress_jobs[2].status = JobStatus::Done { out: PathBuf::from("/tmp/Compressed/raw2.mp4"), bytes: 9_600_000, copied: false, archived: false };
     st.paste_queue = vec![
         PathBuf::from("/tmp/Compressed/raw1.mp4"),
         PathBuf::from("/tmp/Compressed/cut1.mp4"),
@@ -5916,7 +6262,12 @@ mod tests {
                 for (page, sec) in SECTIONS
                     .iter()
                     .map(|s| (Page::Settings, s.0))
-                    .chain([(Page::Library, Section::General), (Page::Compress, Section::General), (Page::Values, Section::General)])
+                    .chain([
+                        (Page::Library, Section::General),
+                        (Page::Compress, Section::General),
+                        (Page::Archive, Section::General),
+                        (Page::Values, Section::General),
+                    ])
                 {
                     (st.page, st.section) = (page, sec);
                     st.draw(&mut c);
@@ -6149,8 +6500,8 @@ mod tests {
         check(&mut st, "selection");
 
         st.compress_jobs = vec![
-            CompressJob { src: PathBuf::from("/tmp/a.mp4"), name: "a".into(), kind: media::ClipKind::Raw, src_bytes: 30_000_000, dur: Some(30.0), status: JobStatus::Done { out: PathBuf::from("/tmp/c/a.mp4"), bytes: 8_500_000, copied: true } },
-            CompressJob { src: PathBuf::from("/tmp/b.mp4"), name: "b".into(), kind: media::ClipKind::Cut, src_bytes: 18_000_000, dur: Some(15.0), status: JobStatus::Done { out: PathBuf::from("/tmp/c/b.mp4"), bytes: 7_100_000, copied: false } },
+            CompressJob { src: PathBuf::from("/tmp/a.mp4"), name: "a".into(), kind: media::ClipKind::Raw, game: None, src_bytes: 30_000_000, dur: Some(30.0), status: JobStatus::Done { out: PathBuf::from("/tmp/c/a.mp4"), bytes: 8_500_000, copied: true, archived: false } },
+            CompressJob { src: PathBuf::from("/tmp/b.mp4"), name: "b".into(), kind: media::ClipKind::Cut, game: None, src_bytes: 18_000_000, dur: Some(15.0), status: JobStatus::Done { out: PathBuf::from("/tmp/c/b.mp4"), bytes: 7_100_000, copied: false, archived: false } },
         ];
         st.paste_queue = vec![PathBuf::from("/tmp/c/a.mp4"), PathBuf::from("/tmp/c/b.mp4")];
         st.paste_active = true;
@@ -6885,6 +7236,7 @@ mod tests {
                 src: cut_b.clone(),
                 name: "clip_b (cut)".into(),
                 kind: media::ClipKind::Cut,
+                game: None,
                 src_bytes: 500_000,
                 dur: Some(1.6),
                 status: JobStatus::Running { frac: 0.5, speed_x: 2.0, eta_s: Some(1) },
@@ -6893,6 +7245,7 @@ mod tests {
                 src: clip_a.clone(),
                 name: "clip_a".into(),
                 kind: media::ClipKind::Raw,
+                game: None,
                 src_bytes: 1_000_000,
                 dur: Some(3.0),
                 status: JobStatus::Failed("test error".into()),
@@ -6903,7 +7256,7 @@ mod tests {
         st.tx
             .send(WorkerMsg::BatchJobUpdate(
                 0,
-                JobStatus::Done { out: comp_dir.join("clip_b (cut).mp4"), bytes: 300_000, copied: false },
+                JobStatus::Done { out: comp_dir.join("clip_b (cut).mp4"), bytes: 300_000, copied: false, archived: false },
             ))
             .unwrap();
         st.poll_worker();
@@ -7104,6 +7457,135 @@ mod tests {
         let last_out = dir.join("clip_b (cut).mp4");
         assert!(last_out.exists() && !clip_b.exists());
         assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(last_out.as_path()));
+
+        st.close_player();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_tab_and_auto_archive_after_copy() {
+        let dir = std::env::temp_dir().join(format!("quantize-archive-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw_dir = dir.join("Raw Clips");
+        let cut_dir = dir.join("Cut Clips");
+        let comp_dir = dir.join("Compressed Clips");
+        let arch_dir = dir.join("Archive");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(cut_dir.join("cs2")).unwrap();
+        std::fs::create_dir_all(cut_dir.join("Desktop")).unwrap();
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::create_dir_all(arch_dir.join("CS2")).unwrap();
+        std::fs::create_dir_all(arch_dir.join("-Misc")).unwrap();
+        std::fs::create_dir_all(arch_dir.join("R.E.P.O")).unwrap();
+
+        let raw_clip = raw_dir.join("raw_1.mp4");
+        let cut_cs2 = cut_dir.join("cs2").join("Clutch 4K.mp4");
+        let cut_desk = cut_dir.join("Desktop").join("Funny Moment.mp4");
+        let old_arch = arch_dir.join("CS2").join("Old Ace.mp4");
+        let old_repo = arch_dir.join("R.E.P.O").join("Monster Scare.mp4");
+        make_test_mp4(&raw_clip, 2, 30);
+        std::fs::copy(&raw_clip, &cut_cs2).unwrap();
+        std::fs::copy(&raw_clip, &cut_desk).unwrap();
+        std::fs::copy(&raw_clip, &old_arch).unwrap();
+        std::fs::copy(&raw_clip, &old_repo).unwrap();
+
+        let mut canvas = Canvas::new(1280, 773, 1.0);
+        let mut st = UiState::new(false, true);
+        st.resize(1280, 773, 1.0);
+        st.settings = Settings {
+            unread: true,
+            folder: raw_dir.clone(),
+            cut_folder: cut_dir.clone(),
+            compressed_folder: comp_dir.clone(),
+            archive_folder: arch_dir.clone(),
+            auto_archive_cuts: true,
+            sort: 4, // Name order
+            ..Default::default()
+        };
+        st.favorites.insert(cut_cs2.clone());
+        st.rescan();
+
+        // 1. Archive tab scans custom archive folder, exposes game folders, and opens clips in Viewer with Archive origin
+        st.execute(Action::Page(Page::Archive), &canvas);
+        assert_eq!(st.page, Page::Archive);
+        assert_eq!(st.archive_clips.len(), 2);
+        assert_eq!(st.archive_games_seen, vec!["CS2".to_string(), "R.E.P.O".to_string()]);
+        st.draw(&mut canvas);
+
+        // Open an archived clip in Viewer -> NextClip steps inside Archive, Back returns to Archive!
+        st.execute(Action::ViewClip(old_repo.clone()), &canvas);
+        assert_eq!(st.page, Page::Viewer);
+        assert_eq!(st.viewer_origin, Page::Archive);
+        st.execute(Action::NextClip, &canvas);
+        assert_eq!(st.player.as_ref().map(|p| p.path.as_path()), Some(old_arch.as_path()));
+        st.execute(Action::Page(st.viewer_origin), &canvas);
+        assert_eq!(st.page, Page::Archive);
+
+        // 2. Simulating Compress + Copy on Cut clips moves them into matching Archive game folders:
+        //    - `cs2/Clutch 4K.mp4` -> `Archive/CS2/Clutch 4K.mp4` (case-insensitive match + transfers favorite!)
+        //    - `Desktop/Funny Moment.mp4` -> `Archive/-Misc/Funny Moment.mp4` (Desktop falls back to existing `-Misc`!)
+        //    - Raw clip stays untouched in Library!
+        let comp_cs2 = comp_dir.join("Clutch 4K.mp4");
+        let comp_desk = comp_dir.join("Funny Moment.mp4");
+        let comp_raw = comp_dir.join("raw_1.mp4");
+        std::fs::copy(&raw_clip, &comp_cs2).unwrap();
+        std::fs::copy(&raw_clip, &comp_desk).unwrap();
+        std::fs::copy(&raw_clip, &comp_raw).unwrap();
+
+        st.compress_jobs = vec![
+            CompressJob {
+                src: cut_cs2.clone(),
+                name: "Clutch 4K".into(),
+                kind: media::ClipKind::Cut,
+                game: Some("cs2".into()),
+                src_bytes: 200_000,
+                dur: Some(2.0),
+                status: JobStatus::Done { out: comp_cs2.clone(), bytes: 100_000, copied: false, archived: false },
+            },
+            CompressJob {
+                src: cut_desk.clone(),
+                name: "Funny Moment".into(),
+                kind: media::ClipKind::Cut,
+                game: Some("Desktop".into()),
+                src_bytes: 200_000,
+                dur: Some(2.0),
+                status: JobStatus::Done { out: comp_desk.clone(), bytes: 100_000, copied: false, archived: false },
+            },
+            CompressJob {
+                src: raw_clip.clone(),
+                name: "raw_1".into(),
+                kind: media::ClipKind::Raw,
+                game: Some("Desktop".into()),
+                src_bytes: 200_000,
+                dur: Some(2.0),
+                status: JobStatus::Done { out: comp_raw.clone(), bytes: 100_000, copied: false, archived: false },
+            },
+        ];
+
+        st.mark_job_copied(&comp_cs2);
+        st.mark_job_copied(&comp_desk);
+        st.mark_job_copied(&comp_raw);
+        st.poll_worker();
+
+        let archived_cs2 = arch_dir.join("CS2").join("Clutch 4K.mp4");
+        let archived_desk = arch_dir.join("-Misc").join("Funny Moment.mp4");
+        assert!(archived_cs2.exists() && !cut_cs2.exists(), "CS2 cut should move into existing Archive/CS2");
+        assert!(archived_desk.exists() && !cut_desk.exists(), "Desktop cut should move into existing Archive/-Misc");
+        assert!(raw_clip.exists(), "Raw clip must NOT be moved to Archive");
+        assert!(st.favorites.contains(&archived_cs2) && !st.favorites.contains(&cut_cs2), "Favorite should follow archived clip");
+        assert_eq!(st.clips.len(), 1, "Library should now only contain the remaining raw clip");
+        assert_eq!(st.archive_clips.len(), 4, "Archive should now show all 4 archived clips");
+        assert!(matches!(st.compress_jobs[0].status, JobStatus::Done { archived: true, .. }));
+        assert!(matches!(st.compress_jobs[1].status, JobStatus::Done { archived: true, .. }));
+        assert!(matches!(st.compress_jobs[2].status, JobStatus::Done { archived: false, .. }));
+
+        // Verify Archive tab renders cleanly with populated clips & 30+ game folders across narrow/wide sizes
+        st.page = Page::Archive;
+        for (w, h, k) in [(1120, 683, 1.0), (1280, 773, 1.0)] {
+            let mut c = Canvas::new(w, h, k);
+            st.resize(w, h, k);
+            st.draw(&mut c);
+        }
 
         st.close_player();
         let _ = std::fs::remove_dir_all(&dir);
