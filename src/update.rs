@@ -249,9 +249,15 @@ fn is_appimage() -> bool {
     std::env::var_os("APPIMAGE").is_some_and(|s| !s.is_empty())
 }
 
+/// Start another AppImage as if from a clean shell. AppImageLauncher catches every AppImage start:
+/// without the opt-out it asks to "Integrate and run", moves the new file away and the update fails.
+/// `TARGET_APPIMAGE` comes from it too and would make the runtime open the old file.
 fn clean_appimage_env(cmd: &mut Command) {
     if is_appimage() {
-        cmd.env_remove("APPIMAGE").env_remove("APPDIR").env_remove("LD_LIBRARY_PATH");
+        for k in ["APPIMAGE", "APPDIR", "LD_LIBRARY_PATH", "TARGET_APPIMAGE", "REDIRECT_APPIMAGE"] {
+            cmd.env_remove(k);
+        }
+        cmd.env("APPIMAGELAUNCHER_DISABLE", "1");
     }
 }
 
@@ -336,9 +342,11 @@ pub fn clean(all: bool) {
 pub fn restart(state: isize) {
     let Ok(exe) = crate::app::launch_exe() else { return };
     let _ = crate::app::ipc_send("QUIT");
-    std::thread::sleep(Duration::from_millis(300));
+    // The recorder finishes open clips first. A new one started before that would just exit.
+    crate::app::wait_until_stopped(Duration::from_secs(15));
     if state != 0 {
         let mut c = Command::new(&exe);
+        c.arg("--again");
         if state == crate::app::PAUSED {
             c.arg("--paused");
         }

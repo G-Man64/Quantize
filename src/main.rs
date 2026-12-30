@@ -188,7 +188,12 @@ fn main() {
         discord::save_known();
         update::helper();
     } else if args.iter().any(|a| a == "--ui") {
-        ui::run(args.iter().any(|a| a == "--updated"));
+        let updated = args.iter().any(|a| a == "--updated");
+        if updated {
+            // Now, not on the next check: AppImageLauncher would add the old file to the app menu
+            update::clean(true);
+        }
+        ui::run(updated);
     } else if args.first().map_or(false, |a| a == "--toast") {
         toast::run(args.get(1).map_or("", |s| s), args.get(2).map(PathBuf::from));
     } else if args.first().map_or(false, |a| a == "--cover") && args.len() == 3 {

@@ -34,6 +34,8 @@ mkdir -p \
 
 install -Dm755 "$ROOT/target/release/quantize" "$APPDIR/usr/bin/quantize"
 
+# X-AppImage-Integrate=false: Quantize adds its own menu entry, so AppImageLauncher must not ask
+# to "Integrate and run". Its dialog also breaks the updater of versions up to 0.4.4.
 cat > "$APPDIR/usr/share/applications/quantize.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
@@ -46,6 +48,7 @@ Terminal=false
 Categories=AudioVideo;Video;Recorder;
 Keywords=clip;replay;shadowplay;record;screen;nvenc;vaapi;pipewire;quantize;
 StartupWMClass=quantize
+X-AppImage-Integrate=false
 EOF
 ln -sf usr/share/applications/quantize.desktop "$APPDIR/quantize.desktop"
 
