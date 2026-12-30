@@ -142,6 +142,10 @@ struct OverlapInfo {
     same: [usize; MAX_PARTS],
     only_mix: [bool; MAX_PARTS],
     redundant_mix: [bool; MAX_PARTS],
+    /// Optional superset track that contains >=2 sub-tracks PLUS additional audio not in any sub-track.
+    superset_mix: Option<usize>,
+    /// Tracks NOT contained in `superset_mix` (played alongside it in default 100% mode).
+    superset_uncontained: [bool; MAX_PARTS],
 }
 
 impl Default for OverlapInfo {
@@ -150,6 +154,8 @@ impl Default for OverlapInfo {
             same: std::array::from_fn(|i| i),
             only_mix: [false; MAX_PARTS],
             redundant_mix: [false; MAX_PARTS],
+            superset_mix: None,
+            superset_uncontained: [false; MAX_PARTS],
         }
     }
 }
@@ -223,6 +229,8 @@ pub struct Player {
     /// Fast background overlap detector for master/sub-track layouts.
     overlap_job: Option<Arc<OverlapJob>>,
     overlap_applied: bool,
+    superset_mix: Option<usize>,
+    superset_uncontained: [bool; MAX_PARTS],
     /// Clock / reverse shuttle / coalesced scrub scheduler / headless fallback tracking.
     last_tick: Instant,
     last_rev_seek: Instant,
@@ -355,7 +363,7 @@ impl Player {
             let mut g = String::new();
             for (slot, &aid) in merged_aids.iter().enumerate() {
                 if mixed_rates {
-                    g.push_str(&format!("[aid{aid}]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[s{slot}];"));
+                    g.push_str(&format!("[aid{aid}]aresample=48000:resampler=swr:filter_size=32:cutoff=0.97,aformat=sample_fmts=fltp:channel_layouts=stereo[s{slot}];"));
                 } else {
                     g.push_str(&format!("[aid{aid}]aformat=sample_fmts=fltp:channel_layouts=stereo[s{slot}];"));
                 }
@@ -377,15 +385,30 @@ impl Player {
             0
         };
 
+        // Immediately exclude an obviously named master mix track (e.g. OBS/GSR "All Mixed" alongside
+        // Games/Discord/Media/Mic) BEFORE the background acoustic detector completes so startup playback
+        // never emits a comb-filtered / muffled burst.
+        let mut initial_redundant = [false; MAX_PARTS];
+        if multi_track_graph && full_mix_slot.is_none() && track_count >= 3 {
+            let mix_named: Vec<usize> = (0..MAX_PARTS)
+                .filter(|&i| parts_present[i] && is_mix_track_name(&part_names[i]))
+                .collect();
+            if mix_named.len() == 1 {
+                initial_redundant[mix_named[0]] = true;
+            }
+        }
+
         // Initial `--af` string: default plays `Full Mix` directly if available (100% identical to standalone mpv!),
-        // otherwise sums all tracks cleanly at unity gain (1.0).
+        // otherwise sums all non-redundant tracks cleanly at unity gain (1.0).
         let initial_af = if multi_track_graph {
             if let Some(fm) = full_mix_slot {
-                let c0 = fm * 2;
-                let c1 = c0 + 1;
-                format!("@mix:lavfi=[pan=stereo|c0=1.0000*c{c0}|c1=1.0000*c{c1}]")
+                build_pan_af(&[(fm, 1.0f32)])
             } else {
-                build_pan_af(&merged_aids.iter().enumerate().map(|(s, _)| (s, 1.0f32)).collect::<Vec<_>>())
+                let active: Vec<(usize, f32)> = (0..MAX_PARTS)
+                    .filter(|&i| parts_present[i] && !initial_redundant[i])
+                    .filter_map(|i| part_slot[i].map(|s| (s, 1.0f32)))
+                    .collect();
+                build_pan_af(&active)
             }
         } else {
             String::new()
@@ -439,9 +462,9 @@ impl Player {
         };
         let (fallback_cs, fallback_trc, fallback_pix_fmt, fallback_bitrate) = probe_video_meta_fallback(path);
 
-        // Kick off fast (~25 ms) non-destructive overlap analysis in the background if >= 2 tracks exist.
-        // This detects master/monitor tracks (like `System Audio` containing `Games + Media + VOIP`
-        // delayed by 1 PipeWire quantum) so custom slider mixing never comb-filters!
+        // Kick off fast (~30 ms) non-destructive FFT overlap analysis in the background if >= 2 tracks exist.
+        // Detects master/monitor tracks (like OBS/GSR `All Mixed` or PipeWire `System Audio` containing
+        // `Games + Discord + Media + Mic` at up to ±170 ms loopback lag) so playback never comb-filters!
         let overlap_job = if track_count >= 2 {
             let job = Arc::new(OverlapJob {
                 stop: AtomicBool::new(false),
@@ -449,8 +472,10 @@ impl Player {
             });
             let job_bg = job.clone();
             let path_bg = path.to_path_buf();
+            let names_bg = part_names.clone();
+            let dur_bg = if raw_st.duration > 0.05 { raw_st.duration } else { dur };
             std::thread::spawn(move || {
-                let info = detect_track_overlaps(&path_bg, &part_aidx, &job_bg.stop);
+                let info = detect_track_overlaps(&path_bg, &part_aidx, &names_bg, dur_bg, &job_bg.stop);
                 if !job_bg.stop.load(Ordering::Relaxed) {
                     *job_bg.result.lock().unwrap() = Some(info);
                 }
@@ -479,7 +504,7 @@ impl Player {
             part_gains: [1.0; MAX_PARTS],
             saved_part_gains: [1.0; MAX_PARTS],
             part_solo: [false; MAX_PARTS],
-            part_redundant_mix: [false; MAX_PARTS],
+            part_redundant_mix: initial_redundant,
             part_names,
             part_codecs,
             track_count,
@@ -503,6 +528,8 @@ impl Player {
             last_af_push: Instant::now() - Duration::from_secs(1),
             overlap_job,
             overlap_applied: false,
+            superset_mix: None,
+            superset_uncontained: [false; MAX_PARTS],
             last_tick: Instant::now(),
             last_rev_seek: Instant::now(),
             last_rgba_pos: -1.0,
@@ -833,6 +860,9 @@ impl Player {
             if (eff - 1.0).abs() < 0.005 {
                 return String::new();
             }
+            if eff > 1.005 {
+                return format!("@mix:lavfi=[volume={eff:.4},{SOFT_LIMITER}]");
+            }
             return format!("@mix:lavfi=[volume={eff:.4}]");
         }
 
@@ -857,6 +887,26 @@ impl Player {
         if all_default {
             if let Some(fm_slot) = self.full_mix_slot {
                 return build_pan_af(&[(fm_slot, master.clamp(0.0, 4.0))]);
+            }
+            // Default playback when a superset monitor track contains >=2 sub-tracks PLUS extra un-isolated audio:
+            // play the superset track + any independent tracks not inside it (zero comb-filtering AND zero lost audio).
+            if let Some(sup) = self.superset_mix {
+                if self.parts_present[sup] {
+                    let mut active = Vec::new();
+                    if let Some(slot) = self.part_slot[sup] {
+                        active.push((slot, master.clamp(0.0, 4.0)));
+                    }
+                    for i in 0..MAX_PARTS {
+                        if i != sup && self.parts_present[i] && self.superset_uncontained[i] && !self.part_redundant_mix[i] {
+                            if let Some(slot) = self.part_slot[i] {
+                                active.push((slot, master.clamp(0.0, 4.0)));
+                            }
+                        }
+                    }
+                    if !active.is_empty() {
+                        return build_pan_af(&active);
+                    }
+                }
             }
         }
 
@@ -915,12 +965,14 @@ impl Player {
             let taken = self.overlap_job.as_ref().and_then(|job| job.result.lock().unwrap().take());
             if let Some(info) = taken {
                 self.part_redundant_mix = info.redundant_mix;
+                self.superset_mix = info.superset_mix;
+                self.superset_uncontained = info.superset_uncontained;
                 self.stems = crate::stems::Stems {
                     same: info.same,
                     only_mix: info.only_mix,
                 };
                 self.overlap_applied = true;
-                // Re-apply audio mix if the user already adjusted a track slider before analysis completed
+                // Re-apply audio mix immediately once acoustic overlap analysis completes
                 self.schedule_af_update(true);
             }
         }
@@ -1251,8 +1303,34 @@ fn cstr_to_string(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
 }
 
+/// Transparent lookahead soft-limiter appended ONLY when summing >=2 tracks or boosting >100% gain.
+/// Bit-transparent below -0.18 dBFS (zero EQ coloration, zero pumping), prevents harsh DAC clipping.
+const SOFT_LIMITER: &str = "alimiter=limit=0.98:attack=2:release=40:level=disabled:asc=false,aformat=sample_fmts=fltp";
+
+/// Recognize standard OBS / GPU Screen Recorder / Quantize master-mix track names.
+pub(crate) fn is_mix_track_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "all mixed"
+            | "full mix"
+            | "master"
+            | "master mix"
+            | "main mix"
+            | "all audio"
+            | "all tracks"
+            | "mixed"
+            | "mix"
+            | "combined"
+            | "system mix"
+            | "quantize"
+            | "all"
+    )
+}
+
 /// Build an exact un-normalized linear float32 `pan=stereo` filter string for merged stereo channel pairs.
 /// Uses `=` (never `<`) so muting/unmuting tracks never triggers volume pumping or attenuation!
+/// Appends a transparent peak limiter when summing multiple tracks or boosting gain >100% to prevent clipping.
 pub fn build_pan_af(active: &[(usize, f32)]) -> String {
     if active.is_empty() {
         return "@mix:lavfi=[pan=stereo|c0=0.0*c0|c1=0.0*c1]".to_string();
@@ -1269,7 +1347,12 @@ pub fn build_pan_af(active: &[(usize, f32)]) -> String {
         left.push_str(&format!("{gain:.4}*c{c0}"));
         right.push_str(&format!("{gain:.4}*c{c1}"));
     }
-    format!("@mix:lavfi=[pan=stereo|c0={left}|c1={right}]")
+    let need_limit = active.len() >= 2 || active.iter().any(|&(_, g)| g > 1.005);
+    if need_limit {
+        format!("@mix:lavfi=[pan=stereo|c0={left}|c1={right},{SOFT_LIMITER}]")
+    } else {
+        format!("@mix:lavfi=[pan=stereo|c0={left}|c1={right}]")
+    }
 }
 
 /// Probe stream-level colorimetry & bitrate directly via FFmpeg (fallback before VO initializes).
@@ -1307,93 +1390,252 @@ fn probe_video_meta_fallback(path: &Path) -> (&'static str, &'static str, String
 
 /// Fast (~25 ms) non-destructive overlap detector over the first 6 seconds of audio.
 /// Detects exact duplicate tracks AND master/monitor tracks (like `System Audio`) that are a pure
-/// sum of other tracks (like `Games + Media + VOIP` delayed by 0..1024 samples of PipeWire quantum).
-/// Never mutates or STFT-processes playback audio!
-fn detect_track_overlaps(path: &Path, part_aidx: &[Option<i32>; MAX_PARTS], stop: &AtomicBool) -> OverlapInfo {
-    let mut info = OverlapInfo::default();
-    let mut monos: [Option<Vec<f32>>; MAX_PARTS] = Default::default();
-    let mut rms = [0.0f32; MAX_PARTS];
+struct FastFft {
+    n: usize,
+    w: Vec<(f32, f32)>,
+}
 
-    for k in 0..MAX_PARTS {
-        if stop.load(Ordering::Relaxed) {
-            return info;
+impl FastFft {
+    fn new(n: usize) -> Self {
+        let w = (0..n / 2)
+            .map(|k| {
+                let (s, c) = (-std::f64::consts::TAU * k as f64 / n as f64).sin_cos();
+                (c as f32, s as f32)
+            })
+            .collect();
+        Self { n, w }
+    }
+
+    fn run(&self, x: &mut [(f32, f32)]) {
+        let n = self.n;
+        let shift = usize::BITS - n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> shift;
+            if i < j {
+                x.swap(i, j);
+            }
         }
-        let Some(aidx) = part_aidx[k] else { continue };
-        // Decode up to 6 seconds only — fast (~4 ms per AAC track)!
-        let Some(pcm) = media::decode_audio_range(path, aidx, 0.0, 6.0) else { continue };
-        let frames = pcm.len() / 2;
-        if frames < 2048 {
-            continue;
-        }
-        let mut m = Vec::with_capacity(frames);
-        let mut energy = 0.0f64;
-        for ch in pcm.as_chunks::<2>().0 {
-            let v = 0.5 * (ch[0] + ch[1]);
-            m.push(v);
-            energy += (v as f64) * (v as f64);
-        }
-        let r = (energy / frames as f64).sqrt() as f32;
-        rms[k] = r;
-        if r > 5e-4 {
-            monos[k] = Some(m);
+        let mut half = 1;
+        while half < n {
+            let step = n / 2 / half;
+            for part in x.chunks_exact_mut(half * 2) {
+                let (a, b) = part.split_at_mut(half);
+                for (k, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                    let w = self.w[k * step];
+                    let t = (b.0 * w.0 - b.1 * w.1, b.0 * w.1 + b.1 * w.0);
+                    *b = (a.0 - t.0, a.1 - t.1);
+                    *a = (a.0 + t.0, a.1 + t.1);
+                }
+            }
+            half *= 2;
         }
     }
+
+    fn back(&self, x: &mut [(f32, f32)]) {
+        self.run(x);
+        x[1..].reverse();
+    }
+}
+
+/// Fast (~30 ms) non-destructive FFT overlap detector over up to 24s (+ mid-clip probe on long clips).
+/// Detects exact duplicate tracks AND master/monitor tracks (like OBS/GSR `All Mixed` or PipeWire
+/// `System Audio`) that contain other isolated tracks (`Games`, `Discord`, `Media`, `Mic`) at ANY
+/// loopback/buffer delay up to ±8192 samples (±170.7 ms) so playback never comb-filters or muffles voices!
+fn detect_track_overlaps(
+    path: &Path,
+    part_aidx: &[Option<i32>; MAX_PARTS],
+    part_names: &[String; MAX_PARTS],
+    duration: f64,
+    stop: &AtomicBool,
+) -> OverlapInfo {
+    const FFT_N: usize = 32768;
+    const BLOCK: usize = 16384;
+    const MAX_LAG: usize = 8192; // ±170.7 ms @ 48 kHz (covers OBS/GSR/PipeWire virtual sink delays)
+    const GUARD: usize = 16384;
+
+    let mut info = OverlapInfo::default();
+    let probe_end = duration.clamp(1.0, 24.0);
+
+    let decode_mono = |aidx: i32, a: f64, b: f64| -> Option<Vec<f32>> {
+        let pcm = media::decode_audio_range(path, aidx, a, b)?;
+        let frames = pcm.len() / 2;
+        if frames < 2048 {
+            return None;
+        }
+        let mut m = Vec::with_capacity(frames);
+        for ch in pcm.as_chunks::<2>().0 {
+            m.push(0.5 * (ch[0] + ch[1]));
+        }
+        Some(m)
+    };
+
+    // Decode first window (0..24s) across all tracks in parallel
+    let first_pass: Vec<Option<Vec<f32>>> = crate::stems::in_parallel(MAX_PARTS, |k| {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let aidx = part_aidx[k]?;
+        decode_mono(aidx, 0.0, probe_end)
+    });
+
+    let rms_of = |v: &[f32]| -> f32 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        let e: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        (e / v.len() as f64).sqrt() as f32
+    };
+
+    let mut raw_monos: [Option<Vec<f32>>; MAX_PARTS] = first_pass.try_into().unwrap_or_default();
+    let silent_present = (0..MAX_PARTS)
+        .filter(|&k| part_aidx[k].is_some() && raw_monos[k].as_ref().map_or(true, |m| rms_of(m) <= 5e-4))
+        .count();
+
+    // On long clips (>30s) where some tracks were silent in the opening 24s (e.g. Discord/Mic quiet at intro),
+    // also sample a 12s mid-clip window in parallel so voices speaking later are still detected!
+    if duration > 30.0 && silent_present > 0 && !stop.load(Ordering::Relaxed) {
+        let mid_a = (duration * 0.45).min((duration - 12.0).max(24.0));
+        let mid_b = (mid_a + 12.0).min(duration);
+        let second_pass: Vec<Option<Vec<f32>>> = crate::stems::in_parallel(MAX_PARTS, |k| {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let aidx = part_aidx[k]?;
+            decode_mono(aidx, mid_a, mid_b)
+        });
+        for k in 0..MAX_PARTS {
+            if let (Some(ref mut base), Some(extra)) = (&mut raw_monos[k], second_pass[k].as_ref()) {
+                base.resize(base.len() + GUARD, 0.0);
+                base.extend_from_slice(extra);
+            }
+        }
+    }
+
+    let mut monos: [Option<Vec<f32>>; MAX_PARTS] = Default::default();
+    for k in 0..MAX_PARTS {
+        if let Some(m) = raw_monos[k].take() {
+            if rms_of(&m) > 5e-4 {
+                monos[k] = Some(m);
+            }
+        }
+    }
+
+    let present_count = part_aidx.iter().filter(|x| x.is_some()).count();
+    let mix_named: Vec<usize> = (0..MAX_PARTS)
+        .filter(|&k| part_aidx[k].is_some() && is_mix_track_name(&part_names[k]))
+        .collect();
 
     let active: Vec<usize> = (0..MAX_PARTS).filter(|&i| monos[i].is_some()).collect();
     if active.len() < 2 {
+        // Silent/near-silent intro clip: still exclude an unambiguous master-mix track alongside >=2 isolated tracks.
+        if present_count >= 3 && mix_named.len() == 1 {
+            info.redundant_mix[mix_named[0]] = true;
+            info.only_mix[mix_named[0]] = true;
+        }
         return info;
     }
 
-    // Best lag in [-1024, +1024] samples (±21.3 ms covers any PipeWire quantum / loopback latency)
-    // using coarse-to-fine search so each pair takes < 1 ms!
-    let find_lag_and_corr = |outer: &[f32], inner: &[f32]| -> (i32, f32, f32) {
+    let fft = FastFft::new(FFT_N);
+
+    // Precompute loudest active blocks (up to 4) for each active track so sparse voice tracks
+    // (e.g. Discord speaking for 2s out of 24s) correlate at full strength (~0.8-0.99) instead of being diluted by silence.
+    let active_blocks: [Vec<usize>; MAX_PARTS] = std::array::from_fn(|k| {
+        let Some(ref m) = monos[k] else { return vec![] };
+        let mut blks: Vec<(f64, usize)> = Vec::new();
+        let mut pos = 0usize;
+        while pos + BLOCK <= m.len() {
+            let e: f64 = m[pos..pos + BLOCK].iter().map(|&x| (x as f64) * (x as f64)).sum();
+            let rms = (e / BLOCK as f64).sqrt();
+            if rms > 5e-4 {
+                blks.push((e, pos));
+            }
+            pos += BLOCK;
+        }
+        if blks.is_empty() && m.len() >= 2048 {
+            blks.push((1.0, 0));
+        }
+        blks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        blks.truncate(4);
+        blks.into_iter().map(|(_, p)| p).collect()
+    });
+
+    // FFT cross-correlation over active blocks of `inner`, searching lags in `[-MAX_LAG, +MAX_LAG]`.
+    // Returns `(lag, corr, gain, peak_to_rms)` where `outer[i] ≈ gain * inner[i - lag]`.
+    let find_lag_and_corr = |outer: &[f32], inner: &[f32], inner_blocks: &[usize]| -> (i32, f32, f32, f32) {
         let n = outer.len().min(inner.len());
-        if n < 4096 {
-            return (0, 0.0, 0.0);
+        if n < 2048 || inner_blocks.is_empty() {
+            return (0, 0.0, 0.0, 0.0);
         }
-        let margin = 1024usize;
-        let len = (n - margin * 2).min(96000);
-        let eval_lag = |lag: i32, step: usize| -> (f64, f64, f64) {
-            let (mut dot, mut eo, mut ei) = (0.0f64, 0.0f64, 0.0f64);
-            let mut i = margin;
-            while i < margin + len {
-                let o = outer[i] as f64;
-                let x = inner[(i as isize - lag as isize) as usize] as f64;
-                dot += o * x;
-                eo += o * o;
-                ei += x * x;
-                i += step;
+        let max_lag = MAX_LAG.min(n.saturating_sub(512) / 2);
+        let mut acc_corr = vec![0.0f64; 2 * max_lag + 1];
+        let mut x = vec![(0.0f32, 0.0f32); FFT_N];
+        let mut y = vec![(0.0f32, 0.0f32); FFT_N];
+
+        for &from in inner_blocks {
+            if stop.load(Ordering::Relaxed) {
+                return (0, 0.0, 0.0, 0.0);
             }
-            (dot, eo, ei)
-        };
-        let mut best_lag = 0i32;
-        let mut best_corr = -1.0f64;
-        for lag in (-1024..=1024).step_by(8) {
-            let (dot, eo, ei) = eval_lag(lag, 8);
-            let c = dot / ((eo * ei).sqrt() + 1e-18);
-            if c > best_corr {
-                best_corr = c;
-                best_lag = lag;
+            let blk_len = BLOCK.min(n.saturating_sub(from));
+            if blk_len < 1024 {
+                continue;
             }
-        }
-        // Fine search around best_lag ± 8 at sample resolution
-        let lo = (best_lag - 8).max(-1024);
-        let hi = (best_lag + 8).min(1024);
-        let mut best_gain = 0.0f64;
-        best_corr = -1.0;
-        for lag in lo..=hi {
-            let (dot, eo, ei) = eval_lag(lag, 2);
-            let c = dot / ((eo * ei).sqrt() + 1e-18);
-            if c > best_corr {
-                best_corr = c;
-                best_lag = lag;
-                best_gain = dot / (ei + 1e-18);
+            for j in 0..FFT_N {
+                let oi = from as isize + j as isize - max_lag as isize;
+                let ov = if oi >= 0 && (oi as usize) < n { outer[oi as usize] } else { 0.0 };
+                let iv = if j < blk_len { inner[from + j] } else { 0.0 };
+                x[j] = (ov, iv);
+            }
+            fft.run(&mut x);
+            for k in 0..FFT_N {
+                let p = x[k];
+                let q = x[(FFT_N - k) % FFT_N];
+                let fo = ((p.0 + q.0) * 0.5, (p.1 - q.1) * 0.5);
+                let fi = ((p.1 + q.1) * 0.5, (q.0 - p.0) * 0.5);
+                // Fo * conj(Fi)
+                y[k] = (fo.0 * fi.0 + fo.1 * fi.1, fo.1 * fi.0 - fo.0 * fi.1);
+            }
+            fft.back(&mut y);
+            for d in 0..=(2 * max_lag) {
+                acc_corr[d] += y[d].0 as f64;
             }
         }
-        (best_lag, best_corr as f32, best_gain as f32)
+
+        let mut best_d = max_lag;
+        let mut best_v = f64::NEG_INFINITY;
+        let mut sum_sq = 0.0f64;
+        for (d, &v) in acc_corr.iter().enumerate() {
+            sum_sq += v * v;
+            if v > best_v {
+                best_v = v;
+                best_d = d;
+            }
+        }
+        let rms_c = (sum_sq / acc_corr.len().max(1) as f64).sqrt();
+        let psr = if rms_c > 1e-18 { (best_v.max(0.0) / rms_c) as f32 } else { 0.0 };
+        let lag = best_d as i32 - max_lag as i32;
+
+        // Measure exact time-domain normalized correlation & least-squares gain at `lag` on active blocks of `inner`
+        let (mut dot, mut eo, mut ei) = (0.0f64, 0.0f64, 0.0f64);
+        for &from in inner_blocks {
+            let blk_len = BLOCK.min(n.saturating_sub(from));
+            for j in 0..blk_len {
+                let ii = from + j;
+                let oi = ii as isize + lag as isize;
+                if oi >= 0 && (oi as usize) < n {
+                    let o = outer[oi as usize] as f64;
+                    let iv = inner[ii] as f64;
+                    dot += o * iv;
+                    eo += o * o;
+                    ei += iv * iv;
+                }
+            }
+        }
+        let corr = (dot / ((eo * ei).sqrt() + 1e-18)) as f32;
+        let gain = (dot / (ei + 1e-18)) as f32;
+        (lag, corr, gain, psr)
     };
 
-    // 1. Check exact duplicates first (e.g. System Audio == Games when VOIP is silent)
+    // 1. Check exact duplicates first (e.g. `All Mixed` == `Games` or `Mic` when other tracks are silent)
     for idx_a in 0..active.len() {
         for idx_b in (idx_a + 1)..active.len() {
             let a = active[idx_a];
@@ -1402,34 +1644,45 @@ fn detect_track_overlaps(path: &Path, part_aidx: &[Option<i32>; MAX_PARTS], stop
                 continue;
             }
             let (ma, mb) = (monos[a].as_ref().unwrap(), monos[b].as_ref().unwrap());
-            let (lag, corr, gain) = find_lag_and_corr(ma, mb);
-            if corr > 0.96 && (0.85..=1.18).contains(&gain) {
-                // Measure exact residual after aligning by `lag`
+            let (lag, corr, gain, psr) = find_lag_and_corr(ma, mb, &active_blocks[b]);
+            if corr > 0.94 && psr > 5.0 && (0.85..=1.18).contains(&gain) {
                 let n = ma.len().min(mb.len());
-                let mut diff_e = 0.0f64;
-                let mut ref_e = 0.0f64;
-                for i in 1024..(n - 1024) {
-                    let o = ma[i] as f64;
-                    let x = mb[(i as isize - lag as isize) as usize] as f64 * (gain as f64);
-                    diff_e += (o - x) * (o - x);
-                    ref_e += o * o;
+                let (mut diff_e, mut ref_e) = (0.0f64, 0.0f64);
+                for &from in &active_blocks[b] {
+                    let blk_len = BLOCK.min(n.saturating_sub(from));
+                    for j in 0..blk_len {
+                        let bi = from + j;
+                        let ai = bi as isize + lag as isize;
+                        if ai >= 0 && (ai as usize) < n {
+                            let o = ma[ai as usize] as f64;
+                            let x = mb[bi] as f64 * (gain as f64);
+                            diff_e += (o - x) * (o - x);
+                            ref_e += o * o;
+                        }
+                    }
                 }
-                if (diff_e / (ref_e + 1e-18)).sqrt() < 0.14 {
-                    // Prefer keeping the non-delayed / isolated track if `lag > 0` (meaning `a` is delayed behind `b`,
-                    // e.g. `System Audio` monitor is 256 samples behind `Games`!)
-                    if lag > 0 {
+                if (diff_e / (ref_e + 1e-18)).sqrt() < 0.18 {
+                    let a_mix = is_mix_track_name(&part_names[a]);
+                    let b_mix = is_mix_track_name(&part_names[b]);
+                    // Always mark the master-mix-named track redundant (never an isolated Mic/Games/Discord track!),
+                    // otherwise prefer marking the delayed monitor track (`lag > 0`) redundant.
+                    let drop_a = if a_mix != b_mix { a_mix } else { lag > 0 };
+                    if drop_a {
                         info.same[a] = b;
                         info.redundant_mix[a] = true;
+                        info.only_mix[a] = true;
                     } else {
                         info.same[b] = a;
                         info.redundant_mix[b] = true;
+                        info.only_mix[b] = true;
                     }
                 }
             }
         }
     }
 
-    // 2. Check if any remaining track `o` is a pure sum of >= 2 other tracks (e.g. System Audio = Games + VOIP)
+    // 2. Check if any remaining track `o` is a master/monitor mix containing other isolated tracks
+    //    (e.g. OBS/GSR `All Mixed` = `Games` [+1209] + `Discord` [+1213] + `Mic` [-4], or PipeWire `System Audio`).
     for &o in &active {
         if info.redundant_mix[o] {
             continue;
@@ -1441,10 +1694,10 @@ fn detect_track_overlaps(path: &Path, part_aidx: &[Option<i32>; MAX_PARTS], stop
                 continue;
             }
             let mc = monos[c].as_ref().unwrap();
-            let (lag, corr, gain) = find_lag_and_corr(mo, mc);
-            // A contained child track is typically aligned at lag >= 0 (delayed into the monitor sink)
-            // with positive correlation and near-unity gain (~0.5..1.5).
-            if corr > 0.18 && (0.5..=1.5).contains(&gain) {
+            let (lag, corr, gain, psr) = find_lag_and_corr(mo, mc, &active_blocks[c]);
+            // Sharp FFT peak (psr > 5.0) + positive correlation + near-unity gain rules out false positives
+            // while reliably detecting voice tracks even when overlapped with loud game audio.
+            if corr > 0.22 && psr > 5.0 && (0.55..=1.45).contains(&gain) {
                 children.push((c, lag, gain));
             }
         }
@@ -1453,24 +1706,47 @@ fn detect_track_overlaps(path: &Path, part_aidx: &[Option<i32>; MAX_PARTS], stop
                 .iter()
                 .map(|&(c, _, _)| monos[c].as_ref().unwrap().len())
                 .fold(mo.len(), usize::min);
-            if n > 4096 {
-                let mut diff_e = 0.0f64;
-                let mut ref_e = 0.0f64;
-                for i in 1024..(n - 1024) {
-                    let mut sum = 0.0f64;
-                    for &(c, lag, _) in &children {
-                        let mc = monos[c].as_ref().unwrap();
-                        sum += mc[(i as isize - lag as isize) as usize] as f64;
+            if n > 2048 {
+                let (mut diff_e, mut ref_e) = (0.0f64, 0.0f64);
+                for &from in &active_blocks[o] {
+                    let blk_len = BLOCK.min(n.saturating_sub(from));
+                    for j in 0..blk_len {
+                        let oi = from + j;
+                        let mut sum = 0.0f64;
+                        let mut valid = true;
+                        for &(c, lag, _) in &children {
+                            let ci = oi as isize - lag as isize;
+                            if ci < 0 || (ci as usize) >= n {
+                                valid = false;
+                                break;
+                            }
+                            sum += monos[c].as_ref().unwrap()[ci as usize] as f64;
+                        }
+                        if !valid {
+                            continue;
+                        }
+                        let o_val = mo[oi] as f64;
+                        let d = o_val - sum;
+                        diff_e += d * d;
+                        ref_e += o_val * o_val;
                     }
-                    let o_val = mo[i] as f64;
-                    let d = o_val - sum;
-                    diff_e += d * d;
-                    ref_e += o_val * o_val;
                 }
                 let residual = (diff_e / (ref_e + 1e-18)).sqrt();
-                if residual < 0.15 {
+                if residual < 0.25 {
                     info.only_mix[o] = true;
                     info.redundant_mix[o] = true;
+                } else {
+                    // Superset monitor: contains >=2 sub-tracks PLUS extra un-isolated audio.
+                    // Mark redundant so custom slider sums NEVER comb-filter, and record superset for default playback.
+                    info.redundant_mix[o] = true;
+                    if info.superset_mix.is_none() {
+                        info.superset_mix = Some(o);
+                        for &a in &active {
+                            if a != o && !info.redundant_mix[a] && !children.iter().any(|&(c, _, _)| c == a) {
+                                info.superset_uncontained[a] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1492,8 +1768,75 @@ mod tests {
         );
         assert_eq!(
             build_pan_af(&[(1, 0.5), (3, 1.5)]),
-            "@mix:lavfi=[pan=stereo|c0=0.5000*c2+1.5000*c6|c1=0.5000*c3+1.5000*c7]"
+            format!("@mix:lavfi=[pan=stereo|c0=0.5000*c2+1.5000*c6|c1=0.5000*c3+1.5000*c7,{SOFT_LIMITER}]")
         );
+    }
+
+    #[test]
+    fn obs_all_mixed_large_lag_and_sparse_voice_detected_without_comb_filter() {
+        // Reproduces real OBS / GPU Screen Recorder 5-track MKV layout:
+        //   Track 0 ("All Mixed") = Games (+25.2ms lag = 1210 samples) + Discord (+25.2ms, speaks only after 2s) + Mic (0ms)
+        //   Track 1 ("Games"), Track 2 ("Discord"), Track 3 ("Media" silent), Track 4 ("Mic")
+        // Previously ±1024 lag search missed +1210 samples -> comb-filtered & muffled voices!
+        let dir = std::env::temp_dir().join(format!("quantize-obs-lag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("obs_large_lag.mkv");
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=4",
+                "-f", "lavfi", "-i", "anoisesrc=color=pink:sample_rate=48000:duration=4:seed=101:amplitude=0.25",
+                "-f", "lavfi", "-i", "anoisesrc=color=pink:sample_rate=48000:duration=4:seed=202:amplitude=0.35",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=4",
+                "-f", "lavfi", "-i", "anoisesrc=color=pink:sample_rate=48000:duration=4:seed=404:amplitude=0.25",
+                "-filter_complex",
+                "[1:a]aformat=channel_layouts=stereo,asplit=2[g0][g1];\
+                 [2:a]aformat=channel_layouts=stereo,volume='if(gt(t,2.0),1,0)':eval=frame,asplit=2[d0][d1];\
+                 [3:a]aformat=channel_layouts=stereo[med];\
+                 [4:a]aformat=channel_layouts=stereo,asplit=2[m0][m1];\
+                 [g0]adelay=25.208|25.208[gd];\
+                 [d0]adelay=25.208|25.208[dd];\
+                 [gd][dd][m0]amix=inputs=3:normalize=0[all]",
+                "-map", "0:v",
+                "-map", "[all]",
+                "-map", "[g1]",
+                "-map", "[d1]",
+                "-map", "[med]",
+                "-map", "[m1]",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "libopus", "-b:a", "192k",
+                "-metadata:s:a:0", "title=All Mixed",
+                "-metadata:s:a:1", "title=Games",
+                "-metadata:s:a:2", "title=Discord",
+                "-metadata:s:a:3", "title=Media",
+                "-metadata:s:a:4", "title=Mic",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("ffmpeg required");
+        assert!(st.success(), "ffmpeg failed creating OBS large-lag MKV");
+
+        let mut pl = Player::open(&clip, 0.0).expect("Player::open failed");
+        assert_eq!(pl.track_count, 5);
+        // Immediately on open (before background thread even finishes), "All Mixed" must be excluded
+        assert!(pl.part_redundant_mix[0], "All Mixed must be excluded immediately on open");
+        assert!(!pl.last_af.contains("*c0"), "initial_af comb-filtered All Mixed: {}", pl.last_af);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pl.overlap_applied && Instant::now() < deadline {
+            pl.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pl.overlap_applied, "background FFT overlap detector did not complete");
+        assert!(pl.part_redundant_mix[0], "FFT detector must mark All Mixed (lag 1210) redundant");
+        assert!(!pl.part_redundant_mix[1] && !pl.part_redundant_mix[2] && !pl.part_redundant_mix[4]);
+        let af = pl.compute_af_string();
+        assert!(!af.contains("*c0"), "All Mixed leaked into active mix: {af}");
+        assert!(af.contains("1.0000*c2") && af.contains("1.0000*c4") && af.contains("1.0000*c8"), "isolated tracks missing from mix: {af}");
+
+        drop(pl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

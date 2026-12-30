@@ -591,13 +591,22 @@ int oc_media_transcode_video(
         ectx->colorspace = AVCOL_SPC_BT709;
         ectx->color_range = AVCOL_RANGE_MPEG;
         ectx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        const char *profile = "high";
+        if (each_frame && ist->codecpar->codec_id == AV_CODEC_ID_H264) {
+            if (ist->codecpar->profile == AV_PROFILE_H264_BASELINE ||
+                ist->codecpar->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE) {
+                profile = "baseline";
+            } else if (ist->codecpar->profile == AV_PROFILE_H264_MAIN) {
+                profile = "main";
+            }
+        }
         if (strcmp(candidates[ci], "h264_nvenc") == 0) {
             av_opt_set(ectx->priv_data, "preset", "p4", 0);
             av_opt_set(ectx->priv_data, "rc", "vbr", 0);
-            av_opt_set(ectx->priv_data, "profile", each_frame ? "main" : "high", 0);
+            av_opt_set(ectx->priv_data, "profile", profile, 0);
         } else {
             av_opt_set(ectx->priv_data, "preset", "veryfast", 0);
-            av_opt_set(ectx->priv_data, "profile", each_frame ? "main" : "high", 0);
+            av_opt_set(ectx->priv_data, "profile", profile, 0);
         }
         if (avcodec_open2(ectx, enc, NULL) == 0) {
             opened = 1;

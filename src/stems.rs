@@ -365,6 +365,11 @@ pub fn split(parts: &mut [Pcm; MAX_PARTS], stop: &AtomicBool) -> Stems {
     let holds = |o: usize, i: usize| fits[o][i].is_some();
     let mut order = lead.clone();
     order.sort_by_key(|&i| lead.iter().filter(|&&o| o != i && holds(o, i)).count());
+    let orig_parts: [Pcm; MAX_PARTS] = if order.iter().any(|&i| lead.iter().any(|&o| o != i && holds(o, i))) {
+        parts.clone()
+    } else {
+        Default::default()
+    };
     let mut moved = [(0i64, 1.0f32); MAX_PARTS];
     let mut inner_count = [0usize; MAX_PARTS];
     let before: Vec<Vec<f32>> = parts.iter().map(|p| p.as_ref().map_or(vec![], |p| powers(p))).collect();
@@ -386,6 +391,22 @@ pub fn split(parts: &mut [Pcm; MAX_PARTS], stop: &AtomicBool) -> Stems {
     }
     for &o in &lead {
         res.only_mix[o] = inner_count[o] >= 2 && nothing_left(&before[o], &powers(parts[o].as_ref().unwrap()));
+    }
+    // When every outer track is purely a redundant mix (e.g. OBS/GSR "All Mixed" = Games + Discord + Media + Mic)
+    // and no partial outer needs spectral subtraction, preserve the pristine, untouched isolated tracks so
+    // voices never pick up STFT `settle()` artifacts or artificial lag shifts, and drop the redundant mix residual.
+    let any_only_mix = lead.iter().any(|&o| res.only_mix[o]);
+    let any_partial_outer = lead.iter().any(|&o| inner_count[o] > 0 && !res.only_mix[o]);
+    if any_only_mix && !any_partial_outer {
+        for &i in &lead {
+            if res.only_mix[i] {
+                if let Some(p) = parts[i].as_mut() {
+                    p.fill(0.0);
+                }
+            } else if orig_parts[i].is_some() {
+                parts[i] = orig_parts[i].clone();
+            }
+        }
     }
     res
 }

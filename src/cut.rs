@@ -486,6 +486,27 @@ impl Sound {
     }
 }
 
+/// Check whether an AVCC sample (or its leading prefix) already contains an inline H.264 SPS NAL unit (type 7).
+fn avcc_prefix_has_sps(buf: &[u8]) -> bool {
+    let mut i = 0usize;
+    for _ in 0..4 {
+        if i + 5 > buf.len() {
+            break;
+        }
+        let len = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+        let nal_type = buf[i + 4] & 0x1f;
+        if nal_type == 7 {
+            return true;
+        }
+        if nal_type == 1 || nal_type == 5 || len == 0 {
+            return false;
+        }
+        let Some(next) = i.checked_add(4).and_then(|v| v.checked_add(len)) else { break };
+        i = next;
+    }
+    false
+}
+
 /// Extract SPS and PPS NAL units from an `stsd` box's `avcC` as 4-byte-length-prefixed AVCC bytes.
 fn avcc_sets(stsd: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -590,9 +611,12 @@ fn stems(src: &Path, idx: &[Option<i32>; MAX_PARTS], a: f64, b: f64) -> ([Pcm; M
     (parts, found)
 }
 
-fn mix(parts: &[Pcm; MAX_PARTS], how: &Sound) -> Vec<f32> {
-    let mut m = vec![0.0f32; parts.iter().flatten().map(|v| v.len()).max().unwrap_or(0)];
-    for (v, g) in parts.iter().zip(how.parts) {
+fn mix(parts: &[Pcm; MAX_PARTS], how: &Sound, skip: &[bool; MAX_PARTS]) -> Vec<f32> {
+    let mut m = vec![0.0f32; parts.iter().enumerate().filter(|(k, _)| !skip[*k]).filter_map(|(_, v)| v.as_ref()).map(|v| v.len()).max().unwrap_or(0)];
+    for (k, (v, g)) in parts.iter().zip(how.parts).enumerate() {
+        if skip[k] {
+            continue;
+        }
         for (dst, &s) in m.iter_mut().zip(v.iter().flatten()) {
             *dst += s * g;
         }
@@ -612,7 +636,7 @@ fn decode_and_build_audio_tracks(src: &Path, a: f64, b: f64, how: &Sound) -> io:
     }
     let n = ff_tracks.len().min(MAX_PARTS);
     let (decoded, found) = stems(src, &std::array::from_fn(|k| ff_tracks.get(k).map(|t| t.audio_idx)), a, b);
-    let mix_pcm = mix(&decoded, how);
+    let mix_pcm = mix(&decoded, how, &found.only_mix);
     if mix_pcm.is_empty() {
         return Ok(vec![]);
     }
@@ -754,7 +778,7 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
                                     lf.read_exact(&mut buf)?;
                                     let own_at = t.own.len() as u64 | OWN;
                                     let mut sz = ls.size;
-                                    if li == 0 && !lead_sets.is_empty() {
+                                    if (li == 0 || ls.key) && !lead_sets.is_empty() && !avcc_prefix_has_sps(&buf) {
                                         t.own.extend_from_slice(&lead_sets);
                                         sz += lead_sets.len() as u32;
                                     }
@@ -762,17 +786,21 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
                                     let scaled_len = ((ls.len as f64 * t.scale as f64 / lv.scale as f64).round() as u32).max(nom_len);
                                     kept.push(Sample { at: own_at, size: sz, dts: 0, len: scaled_len, shift: 0, key: ls.key, sets: false });
                                 }
-                                // Prepend original SPS/PPS to the first copied keyframe so H.264 switches cleanly across the splice
+                                // Prepend original SPS/PPS to EVERY copied keyframe (not just the first!) so
+                                // random seeks (Dolphin/ffmpegthumbs thumbnails, scrubbing, looping) past `fk`
+                                // never decode copied IDR frames using `lead_sets` (which produced solid grey frames).
                                 if fk < end_idx && !orig_sets.is_empty() {
-                                    let s0 = t.samples[fk];
-                                    let mut buf = vec![0u8; s0.size as usize];
-                                    f.seek(SeekFrom::Start(s0.at))?;
-                                    f.read_exact(&mut buf)?;
-                                    let own_at = t.own.len() as u64 | OWN;
-                                    t.own.extend_from_slice(&orig_sets);
-                                    t.own.extend_from_slice(&buf);
-                                    kept.push(Sample { at: own_at, size: orig_sets.len() as u32 + s0.size, ..s0 });
-                                    kept.extend_from_slice(&t.samples[fk + 1..end_idx]);
+                                    t.sets = orig_sets;
+                                    let mut hdr = [0u8; 64];
+                                    for mut s in t.samples[fk..end_idx].iter().copied() {
+                                        if s.key {
+                                            let nread = (s.size as usize).min(hdr.len());
+                                            f.seek(SeekFrom::Start(s.at))?;
+                                            f.read_exact(&mut hdr[..nread])?;
+                                            s.sets = !avcc_prefix_has_sps(&hdr[..nread]);
+                                        }
+                                        kept.push(s);
+                                    }
                                 } else {
                                     kept.extend_from_slice(&t.samples[fk..end_idx]);
                                 }
@@ -812,8 +840,8 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> io::Result<()
         tracks.extend(decode_and_build_audio_tracks(src, a, b, how)?);
     } else if remix {
         let br = if how.bitrate > 0 { how.bitrate } else { AAC_BITRATE };
-        let (decoded_parts, _) = stems(src, &part_idx, a, b);
-        let mix_pcm = Some(mix(&decoded_parts, how)).filter(|m| !m.is_empty());
+        let (decoded_parts, found) = stems(src, &part_idx, a, b);
+        let mix_pcm = Some(mix(&decoded_parts, how, &found.only_mix)).filter(|m| !m.is_empty());
 
         for t in tracks.iter_mut().filter(|t| !t.video) {
             let pcm_opt = match t.part {
@@ -908,7 +936,10 @@ fn write_tracks(src: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track]) -> io
     use crate::mp4::dinf;
     use std::io::{BufWriter, Write};
 
-    let data_len: u64 = tracks.iter().flat_map(|t| &t.samples).map(|s| s.size as u64).sum();
+    let sample_size = |t: &Track, s: &Sample| -> u32 {
+        s.size + if s.sets { t.sets.len() as u32 } else { 0 }
+    };
+    let data_len: u64 = tracks.iter().flat_map(|t| t.samples.iter().map(move |s| sample_size(t, s) as u64)).sum();
     let long = data_len > 0xf000_0000;
 
     let build_moov = |base_off: u64| -> Vec<u8> {
@@ -921,7 +952,7 @@ fn write_tracks(src: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track]) -> io
         let mut track_offs = Vec::with_capacity(tracks.len());
         for t in tracks {
             track_offs.push(off);
-            off += t.samples.iter().map(|s| s.size as u64).sum::<u64>();
+            off += t.samples.iter().map(|s| sample_size(t, s) as u64).sum::<u64>();
         }
 
         let mut m = Vec::new();
@@ -1011,7 +1042,7 @@ fn write_tracks(src: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track]) -> io
                                 });
                                 bx(m, b"stsz", |m| {
                                     u32b(m, 0); u32b(m, 0); u32b(m, t.samples.len() as u32);
-                                    for s in &t.samples { u32b(m, s.size); }
+                                    for s in &t.samples { u32b(m, sample_size(t, s)); }
                                 });
                                 bx(m, if long { b"co64" } else { b"stco" }, |m| {
                                     u32b(m, 0); u32b(m, 1);
@@ -1050,6 +1081,9 @@ fn write_tracks(src: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track]) -> io
         let mut buf = Vec::new();
         for t in tracks {
             for s in &t.samples {
+                if s.sets && !t.sets.is_empty() {
+                    w.write_all(&t.sets)?;
+                }
                 if s.at & OWN != 0 {
                     let at = (s.at & !OWN) as usize;
                     w.write_all(&t.own[at..at + s.size as usize])?;
@@ -1417,6 +1451,87 @@ mod tests {
         assert!(comp_out.starts_with(&comp_dir));
         assert!(comp_out.exists());
         assert!(saw_progress.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_cut_thumbnails_non_grey_at_all_keyframes() {
+        // Multi-GOP High-profile H.264 clip (5s @ 30fps, keyframes at 0s, 2s, 4s).
+        // Smart-Cut [0.5 .. 4.8] re-encodes leading GOP [0.5..2.0] and copies keyframes at 2.0s & 4.0s.
+        // Every copied keyframe MUST carry original SPS/PPS so Dolphin/ffmpegthumbnailer seeking
+        // past the first copied keyframe never outputs solid grey (129, 129, 129) frames.
+        let dir = std::env::temp_dir().join(format!("quantize-cut-thumb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src_high.mp4");
+        let cut_out = dir.join("cut_high.mp4");
+
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+                "-c:v", "libx264", "-profile:v", "high", "-preset", "ultrafast",
+                "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-bf", "0",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed generating High-profile source");
+
+        cut(&src, &cut_out, 0.5, 4.8, &Sound::SAME).unwrap();
+
+        // 1. Verify EVERY keyframe in the output MP4 begins with inline SPS (NAL type 7)
+        let mut f = File::open(&cut_out).unwrap();
+        let (_, tracks) = index(&mut f).unwrap();
+        let vt = tracks.iter().find(|t| t.video).unwrap();
+        let mut key_count = 0usize;
+        for s in vt.samples.iter().filter(|s| s.key) {
+            let mut hdr = vec![0u8; (s.size as usize).min(128)];
+            f.seek(SeekFrom::Start(s.at)).unwrap();
+            f.read_exact(&mut hdr).unwrap();
+            assert!(avcc_prefix_has_sps(&hdr), "keyframe #{key_count} at dts={} missing inline SPS", s.dts);
+            key_count += 1;
+        }
+        assert!(key_count >= 3, "expected >=3 keyframes (lead + 2 copied), got {key_count}");
+
+        // 2. Verify zero decode errors across the entire file
+        let dec = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&cut_out)
+            .args(["-f", "null", "-"])
+            .status()
+            .unwrap();
+        assert!(dec.success(), "ffmpeg reported decode errors on Smart-Cut output");
+
+        // 3. If `ffmpegthumbnailer` is installed, verify thumbnails at 0%, 10%, 20%, 50%, 80% are non-grey!
+        if std::process::Command::new("ffmpegthumbnailer").arg("-v").output().is_ok() {
+            for pct in ["0%", "10%", "20%", "50%", "80%"] {
+                let thumb_p = dir.join(format!("thumb_{}.png", pct.trim_end_matches('%')));
+                let r = std::process::Command::new("ffmpegthumbnailer")
+                    .args(["-i"])
+                    .arg(&cut_out)
+                    .args(["-o"])
+                    .arg(&thumb_p)
+                    .args(["-s", "128", "-t", pct])
+                    .status()
+                    .unwrap();
+                assert!(r.success(), "ffmpegthumbnailer failed at {pct}");
+                let raw = std::process::Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&thumb_p)
+                    .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                    .output()
+                    .unwrap();
+                assert!(!raw.stdout.is_empty());
+                let mn = *raw.stdout.iter().min().unwrap();
+                let mx = *raw.stdout.iter().max().unwrap();
+                assert!(mx - mn > 20, "thumbnail at {pct} is flat/grey (min={mn}, max={mx})");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
