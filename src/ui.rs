@@ -18,10 +18,12 @@ mod compress_page;
 mod editor_page;
 mod nav;
 mod settings_page;
+mod subfolder;
 mod widgets;
 
 use compress_page::{CompressFilter, CompressJob, JobStatus};
 use settings_page::{Section, SECTIONS};
+use subfolder::SubfolderPrompt;
 use widgets::{Edit, Field, Menu, OpenMenu, CTL};
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -232,6 +234,11 @@ enum Action {
     ConfirmSaveCut,
     CancelSaveCut,
     SaveCutInput,
+    PromptSubfolder(Vec<PathBuf>),
+    ConfirmSubfolderPrompt,
+    CancelSubfolderPrompt,
+    PickSubfolder(String),
+    SubfolderInput,
     /// Takes the click and does nothing: the empty parts of a dialog.
     Nop,
     OpenMenu(Menu),
@@ -619,7 +626,7 @@ fn remap_action_path(act: &mut Action, old: &Path, new: &Path) {
         | Action::RenameTitle(p)
         | Action::CompressToggle(p)
         | Action::CompressCopyOne(p) => swap(p),
-        Action::DeleteClips(paths) => {
+        Action::DeleteClips(paths) | Action::PromptSubfolder(paths) => {
             for p in paths {
                 swap(p);
             }
@@ -773,9 +780,10 @@ struct UiState {
     add_game_open: bool,
     running_apps: Vec<(String, String)>,
 
-    // Delete confirmation, Save & Name prompt, Undo, Banner, Export & FIFO background Cut Queue
+    // Delete confirmation, Save & Name prompt, Subfolder prompt, Undo, Banner, Export & FIFO background Cut Queue
     confirm_delete: Option<Vec<PathBuf>>,
     save_cut_prompt: Option<SaveCutPrompt>,
+    subfolder_prompt: Option<SubfolderPrompt>,
     undo: Option<UndoEntry>,
     banner: Option<(String, Instant, bool)>,
     exporting: Option<ExportProgress>,
@@ -970,6 +978,7 @@ impl UiState {
             running_apps: vec![],
             confirm_delete: None,
             save_cut_prompt: None,
+            subfolder_prompt: None,
             undo: None,
             banner: updated.then(|| (format!("Updated to v{}", update::VERSION), Instant::now(), false)),
             exporting: None,
@@ -1908,7 +1917,7 @@ impl UiState {
             focus_new: !advance_next || next_clip.is_none(),
             auto_queue: self.settings.auto_queue_cuts,
             custom_name,
-            game: games::label(&src),
+            game: games::label(&src).or_else(|| self.clips.iter().find(|c| c.path == src).and_then(|c| c.game.clone())),
             cut_root: self.settings.effective_cut_folder(),
             per_game: self.settings.folders,
         };
@@ -2745,6 +2754,11 @@ impl UiState {
             Action::ConfirmSaveCut => self.confirm_save_cut_prompt(),
             Action::CancelSaveCut => self.cancel_save_cut_prompt(),
             Action::SaveCutInput => {}
+            Action::PromptSubfolder(paths) => self.open_subfolder_prompt(paths),
+            Action::ConfirmSubfolderPrompt => self.confirm_subfolder_prompt(None),
+            Action::CancelSubfolderPrompt => self.cancel_subfolder_prompt(),
+            Action::PickSubfolder(name) => self.confirm_subfolder_prompt(Some(name)),
+            Action::SubfolderInput => {}
             // Settings actions
             Action::Preset(id) => {
                 if let Some(&(_, _, h, fps, q)) = PRESETS.iter().find(|p| p.0 == id) {
@@ -3183,7 +3197,12 @@ impl UiState {
             | Action::ScrollBarSet
             | Action::ScrollBarCompress
             | Action::ScrollBarEditorSide => CursorIcon::NsResize,
-            Action::SearchBox | Action::ArchiveSearchBox | Action::CompressSearchBox | Action::RenameTitle(_) | Action::SaveCutInput => CursorIcon::Text,
+            Action::SearchBox
+            | Action::ArchiveSearchBox
+            | Action::CompressSearchBox
+            | Action::RenameTitle(_)
+            | Action::SaveCutInput
+            | Action::SubfolderInput => CursorIcon::Text,
             _ => CursorIcon::Pointer,
         };
         self.hit_ex(rect, action, cursor, None)
@@ -3350,6 +3369,7 @@ impl UiState {
         let mouse = self.mouse;
         if self.confirm_delete.is_some()
             || self.save_cut_prompt.is_some()
+            || self.subfolder_prompt.is_some()
             || self.menu.as_ref().is_some_and(|m| m.bounds.has(mouse.0, mouse.1))
         {
             self.mouse = (-1.0, -1.0);
@@ -3529,11 +3549,18 @@ impl UiState {
             c.set_alpha(1.0);
         }
 
+        // Change clip subfolder modal popup (type a new subfolder or pick a similar existing one)
+        self.draw_subfolder_prompt(c);
+
         // Update active hover cursor + render floating tooltip for hovered controls
         let (mx, my) = self.mouse;
         if let Some(hit) = self.hits.iter().rev().find(|h| h.rect.has(mx, my)) {
             self.cursor = hit.cursor;
-            if self.dragging.is_none() && self.confirm_delete.is_none() && self.save_cut_prompt.is_none() {
+            if self.dragging.is_none()
+                && self.confirm_delete.is_none()
+                && self.save_cut_prompt.is_none()
+                && self.subfolder_prompt.is_none()
+            {
                 if let Some(tip) = hit.tip {
                     let tf = self.mo.to(("tip_in", tip), 0.0, 1.0, 11.0);
                     let (text, keys) = tip.split_once('\t').unwrap_or((tip, ""));
@@ -3631,7 +3658,13 @@ impl UiState {
             let del = format!("Delete ({sel_n})");
             let dw = self.btn_w(c, &del, true);
             let mut sx = area.right() - pad - dw;
-            self.btn(c, r(sx, top_y, dw, CTL), &del, Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths));
+            self.btn(c, r(sx, top_y, dw, CTL), &del, Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths.clone()));
+            let mv_lbl = "Subfolder";
+            let mw = self.btn_w(c, mv_lbl, true);
+            if sx - 8.0 - mw >= left_end + 8.0 {
+                sx -= mw + 8.0;
+                self.btn_tip(c, r(sx, top_y, mw, CTL), mv_lbl, Some(icons::FOLDER_SHARE), false, false, Action::PromptSubfolder(sel_paths), Some("Change subfolder for selected clips\tCtrl+M"));
+            }
             let comp = format!("Compress ({sel_n})");
             let cw = self.btn_w(c, &comp, true);
             if sx - 8.0 - cw >= left_end + 8.0 {
@@ -3729,11 +3762,17 @@ impl UiState {
             let card = r(cx, cy, cw, ch);
             let is_sel = self.selected.contains(&clip_path);
             let is_renaming = self.renaming.as_ref().is_some_and(|ren| ren.path == clip_path);
+            let game_lbl = clip_game.as_deref().unwrap_or(games::DESKTOP);
+            let game_w = (c.measure(game_lbl, 11.5, false) + 6.0).min((cw - 76.0).max(40.0));
             let card_top = r(card.x, card.y, card.w, th + 5.0);
             let title_hit = r(card.x + 6.0, card.y + th + 5.0, cw - 12.0, 22.0);
-            let card_bot = r(card.x, card.y + th + 27.0, card.w, (ch - (th + 27.0)).max(0.0));
+            let bot_y = card.y + th + 27.0;
+            let bot_h = (ch - (th + 27.0)).max(0.0);
+            let game_hit = r(card.x + 8.0, bot_y, game_w + 4.0, bot_h);
+            let card_bot_right = r(game_hit.right(), bot_y, (card.right() - game_hit.right()).max(0.0), bot_h);
             let _ = self.hit(card_top, Action::ViewClip(clip_path.clone()));
-            let _ = self.hit(card_bot, Action::ViewClip(clip_path.clone()));
+            let _ = self.hit(card_bot_right, Action::ViewClip(clip_path.clone()));
+            let ghov = self.hit_ex(game_hit, Action::PromptSubfolder(vec![clip_path.clone()]), CursorIcon::Pointer, Some("Change subfolder"));
             let thov = self.hit_ex(title_hit, Action::RenameTitle(clip_path.clone()), CursorIcon::Text, None);
             let hov = self.hit_clip.map_or(true, |cl| cl.has(self.mouse.0, self.mouse.1)) && card.has(self.mouse.0, self.mouse.1);
             let down = hov && self.pressed.as_ref().is_some_and(|(_, act)| matches!(act, Action::ViewClip(p) if p == &clip_path));
@@ -3829,7 +3868,7 @@ impl UiState {
                 }
             }
             if h > 0.04 {
-                let actions: [(f32, &str, C, Action, &'static str); 5] = [
+                let actions: [(f32, &str, C, Action, &'static str); 6] = [
                     (tr.x + 6.0, icons::SCISSORS, WHITE, Action::EditClip(clip_path.clone()), "Edit"),
                     (
                         tr.x + 34.0,
@@ -3841,6 +3880,7 @@ impl UiState {
                     (tr.x + 62.0, icons::BRAND_DISCORD, WHITE, Action::ShareDiscord(clip_path.clone()), "Copy for Discord"),
                     (tr.x + 90.0, icons::TRASH, RED, Action::DeleteClips(vec![clip_path.clone()]), "Delete"),
                     (tr.x + 118.0, icons::PENCIL, SUB, Action::RenameClip(clip_path.clone()), "Rename"),
+                    (tr.x + 146.0, icons::FOLDER_SHARE, SUB, Action::PromptSubfolder(vec![clip_path.clone()]), "Change subfolder"),
                 ];
                 for (ax, ic, col, act, tip) in actions {
                     let ab = r(ax, tr.y + 6.0, 24.0, 22.0);
@@ -3890,8 +3930,18 @@ impl UiState {
                 }
                 c.text(&clip_name, title_text_r, RENAME_FONT_SIZE, true, Al::L, mix(TEXT, WHITE, h.max(th_anim)));
             }
-            let sub = format!("{} · {}", clip_game.as_deref().unwrap_or(games::DESKTOP), size_name(clip_bytes));
-            c.text(&sub, r(dcard.x + 10.0, dcard.y + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
+            let sub_y = dcard.y + th + 27.0;
+            let g_anim = self.mo.on(("gameh", &clip_path), ghov, 14.0);
+            if g_anim > 0.02 {
+                c.fill(r(dcard.x + 7.0, sub_y, game_w + 2.0, 18.0), 4.0, wa(0.08 * g_anim));
+            }
+            c.text(game_lbl, r(dcard.x + 10.0, sub_y, game_w, 18.0), 11.5, false, Al::L, mix(SUB, WHITE, g_anim));
+            let rest = format!(" · {}", size_name(clip_bytes));
+            let rest_x = dcard.x + 10.0 + game_w - 2.0;
+            let rest_w = (dcard.right() - 10.0 - rest_x).max(0.0);
+            if rest_w > 12.0 {
+                c.text(&rest, r(rest_x, sub_y, rest_w, 18.0), 11.5, false, Al::L, SUB);
+            }
         }
         for p in want_thumbs {
             self.request_thumb(&p);
@@ -4188,9 +4238,11 @@ impl UiState {
             Action::QueueCompressToggle(path.clone()),
             Some(if is_queued { "Remove from Compress queue\tQ" } else { "Queue for Batch Compress\tQ" }),
         );
-        // Copy / Reveal / Fav / Delete
+        // Copy / Subfolder / Reveal / Fav / Delete
         rx -= 38.0;
         self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::COPY), false, false, Action::CopyClip(path.clone()), Some("Copy file"));
+        rx -= 38.0;
+        self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::FOLDER_SHARE), false, false, Action::PromptSubfolder(vec![path.clone()]), Some("Change subfolder\tCtrl+M"));
         rx -= 38.0;
         self.btn_tip(c, r(rx, cy, 32.0, 34.0), "", Some(icons::FOLDER), false, false, Action::RevealClip(path.clone()), Some("Show in folder"));
         rx -= 38.0;
@@ -4661,6 +4713,14 @@ impl UiState {
             }
             return;
         }
+        if let Action::SubfolderInput = d {
+            if let Some(ref mut prompt) = self.subfolder_prompt {
+                let rel_x = mx - prompt.input.text_rect.x + prompt.input.scroll_x;
+                prompt.input.cursor = canvas.text_index_at(&prompt.input.text, rel_x, RENAME_FONT_SIZE, true);
+                prompt.input.ensure_cursor_visible(canvas);
+            }
+            return;
+        }
         let b = self.drag_bar;
         let frac = ((mx - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
         let fine = self.mods.shift_key();
@@ -4978,6 +5038,11 @@ impl UiState {
             return;
         }
 
+        // Change clip subfolder modal popup
+        if self.subfolder_prompt_key(&ev.logical_key, canvas) {
+            return;
+        }
+
         // Save & Name clip modal popup
         if self.save_cut_prompt_key(&ev.logical_key, canvas) {
             return;
@@ -5197,6 +5262,19 @@ impl UiState {
                 (true, "r") if matches!(self.page, Page::Editor | Page::Viewer) => {
                     if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
                         self.execute(Action::RenameClip(p), canvas);
+                    }
+                }
+                (true, "m") => {
+                    if matches!(self.page, Page::Editor | Page::Viewer) {
+                        if let Some(p) = self.player.as_ref().map(|p| p.path.clone()) {
+                            self.execute(Action::PromptSubfolder(vec![p]), canvas);
+                        }
+                    } else if self.page == Page::Library && !self.selected.is_empty() {
+                        let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+                        self.execute(Action::PromptSubfolder(paths), canvas);
+                    } else if self.page == Page::Archive && !self.archive_selected.is_empty() {
+                        let paths: Vec<PathBuf> = self.archive_selected.iter().cloned().collect();
+                        self.execute(Action::PromptSubfolder(paths), canvas);
                     }
                 }
                 (false, "e") if self.page == Page::Viewer => {
@@ -5628,7 +5706,9 @@ impl ApplicationHandler<UiWake> for UiApp {
                     MouseScrollDelta::LineDelta(x, y) => (-x * 88.0, -y * 88.0),
                     MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / self.state.scale * 1.4, -(p.y as f32) / self.state.scale * 1.4),
                 };
-                if let Some(m) = self.state.menu.as_mut() {
+                if let Some(prompt) = self.state.subfolder_prompt.as_mut() {
+                    prompt.scroll = (prompt.scroll + dy).clamp(0.0, prompt.max_scroll);
+                } else if let Some(m) = self.state.menu.as_mut() {
                     // The wheel moves the list, not the page below it.
                     m.scroll = (m.scroll + dy).clamp(0.0, m.max_scroll);
                 } else { match self.state.page {
@@ -5750,6 +5830,14 @@ impl ApplicationHandler<UiWake> for UiApp {
                                         self.state.dragging = Some(Action::SaveCutInput);
                                     }
                                 }
+                            } else if let Action::SubfolderInput = act {
+                                let text_r = r(rect.x + 8.0, rect.y + (rect.h - 20.0) * 0.5, (rect.w - 16.0).max(1.0), 20.0);
+                                let shift = self.state.mods.shift_key();
+                                if let Some(ref mut prompt) = self.state.subfolder_prompt {
+                                    if UiState::begin_rename_state_click(&mut prompt.input, text_r, mx, my, shift, &self.canvas) {
+                                        self.state.dragging = Some(Action::SubfolderInput);
+                                    }
+                                }
                             } else if matches!(
                                 act,
                                 Action::SeekBar
@@ -5864,6 +5952,7 @@ impl ApplicationHandler<UiWake> for UiApp {
                     || self.state.editor_shortcuts_open
                     || self.state.renaming.is_some()
                     || self.state.save_cut_prompt.is_some()
+                    || self.state.subfolder_prompt.is_some()
                     || (self.state.daemon_state == 2 && self.state.film_ms > 0);
                 let ui_needed = full_ui || self.bar_only_dirty;
                 self.dirty = false;

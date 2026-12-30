@@ -205,7 +205,13 @@ impl UiState {
             let del = format!("Delete ({sel_n})");
             let dw = self.btn_w(c, &del, true);
             let mut sx = area.right() - pad - dw;
-            self.btn(c, r(sx, top_y, dw, CTL), &del, Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths));
+            self.btn(c, r(sx, top_y, dw, CTL), &del, Some(icons::TRASH), false, true, Action::DeleteClips(sel_paths.clone()));
+            let mv_lbl = "Subfolder";
+            let mw = self.btn_w(c, mv_lbl, true);
+            if sx - 8.0 - mw >= left_end + 8.0 {
+                sx -= mw + 8.0;
+                self.btn_tip(c, r(sx, top_y, mw, CTL), mv_lbl, Some(icons::FOLDER_SHARE), false, false, Action::PromptSubfolder(sel_paths), Some("Change subfolder for selected clips\tCtrl+M"));
+            }
             if sx - 8.0 - 58.0 >= left_end + 8.0 {
                 sx -= 66.0;
                 self.btn(c, r(sx, top_y, 58.0, CTL), "None", None, false, false, Action::ArchiveSelectNone);
@@ -337,11 +343,17 @@ impl UiState {
             let card = r(cx, cy, cw, ch);
             let is_sel = self.archive_selected.contains(&clip_path);
             let is_renaming = self.renaming.as_ref().is_some_and(|ren| ren.path == clip_path);
+            let game_lbl = clip_game.as_deref().unwrap_or(games::DESKTOP);
+            let game_w = (c.measure(game_lbl, 11.5, false) + 6.0).min((cw - 76.0).max(40.0));
             let card_top = r(card.x, card.y, card.w, th + 5.0);
             let title_hit = r(card.x + 6.0, card.y + th + 5.0, cw - 12.0, 22.0);
-            let card_bot = r(card.x, card.y + th + 27.0, card.w, (ch - (th + 27.0)).max(0.0));
+            let bot_y = card.y + th + 27.0;
+            let bot_h = (ch - (th + 27.0)).max(0.0);
+            let game_hit = r(card.x + 8.0, bot_y, game_w + 4.0, bot_h);
+            let card_bot_right = r(game_hit.right(), bot_y, (card.right() - game_hit.right()).max(0.0), bot_h);
             let _ = self.hit(card_top, Action::ViewClip(clip_path.clone()));
-            let _ = self.hit(card_bot, Action::ViewClip(clip_path.clone()));
+            let _ = self.hit(card_bot_right, Action::ViewClip(clip_path.clone()));
+            let ghov = self.hit_ex(game_hit, Action::PromptSubfolder(vec![clip_path.clone()]), CursorIcon::Pointer, Some("Change subfolder"));
             let thov = self.hit_ex(title_hit, Action::RenameTitle(clip_path.clone()), CursorIcon::Text, None);
             let hov = self.hit_clip.map_or(true, |cl| cl.has(self.mouse.0, self.mouse.1)) && card.has(self.mouse.0, self.mouse.1);
             let down = hov && self.pressed.as_ref().is_some_and(|(_, act)| matches!(act, Action::ViewClip(p) if p == &clip_path));
@@ -400,12 +412,13 @@ impl UiState {
 
             // Quick hover actions on card
             if h > 0.04 {
-                let actions: [(f32, &str, C, Action, &'static str); 5] = [
+                let actions: [(f32, &str, C, Action, &'static str); 6] = [
                     (tr.x + 6.0, icons::SCISSORS, WHITE, Action::EditClip(clip_path.clone()), "Edit"),
                     (tr.x + 34.0, icons::BRAND_DISCORD, WHITE, Action::ShareDiscord(clip_path.clone()), "Copy for Discord"),
                     (tr.x + 62.0, icons::FOLDER, WHITE, Action::RevealClip(clip_path.clone()), "Show in file manager"),
                     (tr.x + 90.0, icons::TRASH, RED, Action::DeleteClips(vec![clip_path.clone()]), "Delete"),
                     (tr.x + 118.0, icons::PENCIL, SUB, Action::RenameClip(clip_path.clone()), "Rename"),
+                    (tr.x + 146.0, icons::FOLDER_SHARE, SUB, Action::PromptSubfolder(vec![clip_path.clone()]), "Change subfolder"),
                 ];
                 for (ax, ic, col, act, tip) in actions {
                     let ab = r(ax, tr.y + 6.0, 24.0, 22.0);
@@ -455,8 +468,18 @@ impl UiState {
                 }
                 c.text(&clip_name, title_text_r, RENAME_FONT_SIZE, true, Al::L, mix(TEXT, WHITE, h.max(th_anim)));
             }
-            let sub = format!("{} · {}", clip_game.as_deref().unwrap_or(games::DESKTOP), size_name(clip_bytes));
-            c.text(&sub, r(dcard.x + 10.0, dcard.y + th + 26.0, cw - 20.0, 18.0), 11.5, false, Al::L, SUB);
+            let sub_y = dcard.y + th + 27.0;
+            let g_anim = self.mo.on(("agameh", &clip_path), ghov, 14.0);
+            if g_anim > 0.02 {
+                c.fill(r(dcard.x + 7.0, sub_y, game_w + 2.0, 18.0), 4.0, wa(0.08 * g_anim));
+            }
+            c.text(game_lbl, r(dcard.x + 10.0, sub_y, game_w, 18.0), 11.5, false, Al::L, mix(SUB, WHITE, g_anim));
+            let rest = format!(" · {}", size_name(clip_bytes));
+            let rest_x = dcard.x + 10.0 + game_w - 2.0;
+            let rest_w = (dcard.right() - 10.0 - rest_x).max(0.0);
+            if rest_w > 12.0 {
+                c.text(&rest, r(rest_x, sub_y, rest_w, 18.0), 11.5, false, Al::L, SUB);
+            }
         }
         for p in want_thumbs {
             self.request_thumb(&p);

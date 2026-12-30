@@ -837,6 +837,17 @@ impl UiState {
             c,
             r(rx, r2y, 34.0, CTL),
             "",
+            Some(icons::FOLDER_SHARE),
+            false,
+            false,
+            Action::PromptSubfolder(vec![path.clone()]),
+            Some("Change subfolder\tCtrl+M"),
+        );
+        rx -= 34.0 + 6.0;
+        self.btn_tip(
+            c,
+            r(rx, r2y, 34.0, CTL),
+            "",
             Some(icons::TRASH),
             false,
             false,
@@ -949,6 +960,7 @@ impl UiState {
             ("Home / End", "Jump to clip start / end"),
             ("R", "Reset trim handles"),
             ("Ctrl + R", "Rename active clip"),
+            ("Ctrl + M", "Change clip subfolder"),
             ("B", "Cycle loop / play once & pause / full"),
             ("+ / - / Wheel", "Zoom timeline in / out (\\ to reset)"),
             ("Shift + Drag", "Precision fine-drag trim handle"),
