@@ -33,8 +33,13 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+
+#[derive(Clone, Copy, Debug)]
+enum UiWake {
+    VideoFrame,
+}
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
@@ -213,6 +218,7 @@ enum Action {
     PartGain(usize, f32),
     PartGainSlider(usize),
     PartMute(usize),
+    PartSolo(usize),
     ResetPartGains,
     CutSaveNew,
     CutOverwrite,
@@ -629,6 +635,8 @@ struct UiState {
 
     // Player & Editor
     player: Option<Player>,
+    gl_raw: Option<*mut media::OcGlOpaque>,
+    wake_proxy: Option<EventLoopProxy<UiWake>>,
     gpu_video: bool,
     video_rect: Option<(R, f32)>,
     trim_a: f64,
@@ -798,6 +806,8 @@ impl UiState {
             new_clips: HashMap::new(),
             pulse_clock: Instant::now(),
             player: None,
+            gl_raw: None,
+            wake_proxy: None,
             gpu_video: false,
             video_rect: None,
             trim_a: 0.0,
@@ -1216,13 +1226,28 @@ impl UiState {
         cv.notify_one();
     }
 
+    /// Strictly detach libmpv's OpenGL render context while EGL is current before destroying the player.
+    fn close_player(&mut self) {
+        if let Some(mut pl) = self.player.take() {
+            pl.destroy(self.gl_raw);
+        }
+    }
+
     fn open_clip(&mut self, path: PathBuf, edit: bool) {
-        if let Some(mut pl) = Player::open(&path, self.settings.volume as f32 / 100.0) {
+        self.close_player();
+        let wake = self.wake_proxy.as_ref().map(|proxy| {
+            let p = proxy.clone();
+            Arc::new(move || {
+                let _ = p.send_event(UiWake::VideoFrame);
+            }) as Arc<dyn Fn() + Send + Sync>
+        });
+        if let Some(mut pl) = Player::open_with_gl(&path, self.settings.volume as f32 / 100.0, self.gl_raw, wake) {
             self.trim_a = 0.0;
             self.trim_b = pl.duration;
             pl.loop_a = 0.0;
             pl.loop_b = pl.duration;
             pl.loop_selection = true;
+            pl.sync_audio(None);
             self.editor_zoom = 1.0;
             self.editor_view_start = 0.0;
             self.editor_undo.clear();
@@ -1518,7 +1543,7 @@ impl UiState {
             }
             self.save_favorites();
             if was_clip.as_ref().map_or(false, |c| pairs.iter().any(|(o, _)| o == c)) {
-                self.player = None;
+                self.close_player();
                 self.page = Page::Library;
             }
             self.undo = Some(UndoEntry { pairs, favs: favs_had, page: was_page, clip: was_clip });
@@ -1548,7 +1573,7 @@ impl UiState {
                     }
                 }
                 if p == Page::Library {
-                    self.player = None;
+                    self.close_player();
                 }
                 if p != self.page {
                     self.set_scroll = 0.0;
@@ -1902,12 +1927,14 @@ impl UiState {
                     pl.toggle_part_mute(i);
                 }
             }
+            Action::PartSolo(i) => {
+                if let Some(ref mut pl) = self.player {
+                    pl.toggle_part_solo(i);
+                }
+            }
             Action::ResetPartGains => {
                 if let Some(ref mut pl) = self.player {
-                    pl.gain = 1.0;
-                    pl.part_gains = [1.0; crate::audio::MAX_PARTS];
-                    pl.saved_part_gains = [1.0; crate::audio::MAX_PARTS];
-                    pl.sync_audio(None);
+                    pl.reset_all_tracks();
                 }
             }
             Action::CutSaveNew => self.start_export_cut(false),
@@ -2924,19 +2951,20 @@ impl UiState {
                 };
                 let rows: Vec<(&str, String)> = vec![
                     ("Video", format!("{} · {}×{} @ {:.2} fps", st.codec_name.to_uppercase(), st.w, st.h, st.fps)),
-                    ("Decoder", format!("{} (Queue {} · Cache {} · {} hits)", st.hw_name, st.queue_depth, st.cache_depth, st.cache_hits)),
+                    ("Decoder", format!("libmpv {} ({})", st.hw_name, if st.is_hw { "Zero-Copy GPU" } else { "Software" })),
                     ("Format", format!("{} · {} · {} · {}",
                         if st.pix_fmt_name.is_empty() { "nv12" } else { &st.pix_fmt_name },
                         st.color_space,
                         st.transfer,
                         if st.full_range { "Full" } else { "Limited" })),
-                    ("Scaling", "GPU Catmull-Rom / 4×4 AA + TPDF Dither".into()),
-                    ("Output", format!("{:.1} fps present · {} decoded · {} dropped", self.present_fps, st.decoded_frames, st.dropped_frames)),
+                    ("Scaling", "libmpv GPU Spline36 / Mitchell + Dither".into()),
+                    ("Output", format!("{:.1} fps present · {} dropped", self.present_fps, st.dropped_frames)),
                     ("Bitrate", br_str),
-                    ("Audio", format!("PipeWire F32 48kHz · {} trk · {} · {:.1} ms lat",
-                        pl.track_count.max(st.audio_tracks as usize),
-                        if st.streaming_audio { "Stream" } else { "Stems" },
-                        st.audio_latency_ms)),
+                    ("Audio", format!("{} {} {:.1} kHz · {} trk",
+                        if st.ao_name.is_empty() { "pipewire" } else { &st.ao_name },
+                        if st.audio_format.is_empty() { "floatp" } else { &st.audio_format },
+                        st.audio_samplerate as f64 / 1000.0,
+                        pl.track_count.max(st.audio_tracks as usize))),
                     ("A/V Sync", format!("{:+.1} ms · Speed {}", st.av_sync_ms, editor_page::speed_label(pl.speed))),
                 ];
                 let sw = 388.0f32.min(vid.w - 28.0);
@@ -3136,12 +3164,15 @@ impl UiState {
     ) {
         let row_indices: Vec<usize> = (0..crate::audio::MAX_PARTS).filter(|&i| parts_present[i]).collect();
         let n_rows = row_indices.len();
-        let same = self.player.as_ref().map(|p| p.stems).unwrap_or_default().same;
-        let master_gain = self.player.as_ref().map_or(1.0, |p| p.gain);
+        let (part_solo, part_redundant, master_gain) = self.player.as_ref().map_or(
+            ([false; crate::audio::MAX_PARTS], [false; crate::audio::MAX_PARTS], 1.0),
+            |p| (p.part_solo, p.part_redundant_mix, p.gain),
+        );
+        let any_solo = row_indices.iter().any(|&i| part_solo[i]);
         let show_master = self.page == Page::Editor && n_rows >= 1;
         let master_h = if show_master { 46.0 } else { 0.0 };
 
-        let pw = 416.0;
+        let pw = 448.0;
         let ph = 82.0 + master_h + n_rows.max(1) as f32 * 42.0;
         let pop_k = self.mo.to("mix_pop", 0.0, 1.0, 14.0);
         let pop = r((anchor_right - pw).max(16.0), (anchor_bottom - ph).max(16.0) + (1.0 - pop_k) * 8.0, pw, ph);
@@ -3156,9 +3187,9 @@ impl UiState {
             format!("Audio Tracks ({n_rows})")
         };
         c.text(&header, r(pop.x + 14.0, pop.y + 10.0, 240.0, 24.0), 13.5, true, Al::L, TEXT);
-        let modified = (master_gain - 1.0).abs() > 0.02 || row_indices.iter().any(|&i| (part_gains[i] - 1.0).abs() > 0.02);
+        let modified = any_solo || (master_gain - 1.0).abs() > 0.02 || row_indices.iter().any(|&i| (part_gains[i] - 1.0).abs() > 0.02);
         if modified {
-            self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all to 100%"));
+            self.btn_tip(c, r(pop.right() - 74.0, pop.y + 8.0, 60.0, 24.0), "Reset", None, false, false, Action::ResetPartGains, Some("Reset all to 100% & clear solo"));
         }
 
         let mut list_y = pop.y + 42.0;
@@ -3176,13 +3207,13 @@ impl UiState {
                 Action::ResetGain,
                 Some("Reset master loudness to 100%"),
             );
-            c.text("Master Gain", r(pop.x + 48.0, ry + 2.0, 124.0, 28.0), 12.0, true, Al::L, TEXT);
-            let sbar = r(pop.x + 176.0, ry + 9.0, 170.0, 14.0);
+            c.text("Master Gain", r(pop.x + 48.0, ry + 2.0, 152.0, 28.0), 12.0, true, Al::L, TEXT);
+            let sbar = r(pop.x + 206.0, ry + 9.0, 172.0, 14.0);
             self.slider(c, sbar, (master_gain / 2.0).clamp(0.0, 1.0), Action::MasterGainSlider, Some("Clip loudness (0–200%, Up/Down keys)"));
             let pct = format!("{}%", (master_gain * 100.0).round() as u32);
             c.text(
                 &pct,
-                r(pop.x + 352.0, ry + 2.0, 50.0, 28.0),
+                r(pop.x + 384.0, ry + 2.0, 50.0, 28.0),
                 12.0,
                 (master_gain - 1.0).abs() > 0.02,
                 Al::R,
@@ -3198,18 +3229,21 @@ impl UiState {
             for (row_i, &i) in row_indices.iter().enumerate() {
                 let ry = list_y + row_i as f32 * 42.0;
                 let g = part_gains[i];
-                let shared = row_indices.iter().any(|&k| k != i && same[k] == same[i]);
-                let enabled = g > 0.01;
+                let soloed = part_solo[i];
+                let redundant = part_redundant[i];
+                let enabled = g > 0.01 && (!any_solo || soloed);
                 let name = part_names[i].as_str();
                 let codec = part_codecs[i].as_str();
-                let label = if !codec.is_empty() && name.starts_with("Track ") {
+                let label = if redundant {
+                    format!("{name} (Mix)")
+                } else if !codec.is_empty() && name.starts_with("Track ") {
                     format!("{name} ({codec})")
                 } else {
                     name.to_string()
                 };
                 let ic = Self::track_icon_for(name);
                 let mb = r(pop.x + 14.0, ry + 2.0, 28.0, 28.0);
-                let muted_ic = if !enabled { icons::VOLUME_OFF } else { ic };
+                let muted_ic = if g <= 0.01 { icons::VOLUME_OFF } else { ic };
                 self.btn_tip(
                     c,
                     mb,
@@ -3218,25 +3252,55 @@ impl UiState {
                     enabled,
                     false,
                     Action::PartMute(i),
-                    Some(if enabled { "Mute track" } else { "Unmute track" }),
+                    Some(if g > 0.01 { "Mute track" } else { "Unmute track" }),
                 );
-                c.text(&label, r(pop.x + 48.0, ry + 2.0, 124.0, 28.0), 12.0, enabled, Al::L, if enabled { TEXT } else { DIM });
-                let sbar = r(pop.x + 176.0, ry + 9.0, 170.0, 14.0);
-                self.slider(c, sbar, (g / 2.0).clamp(0.0, 1.0), Action::PartGainSlider(i), Some(if shared { "Same sound as another track: they share one volume" } else { "Track volume (0–200%)" }));
-                let pct = if !enabled { "Off".to_string() } else { format!("{}%", (g * 100.0).round() as u32) };
+                let sb = r(pop.x + 46.0, ry + 2.0, 26.0, 28.0);
+                self.btn_tip(
+                    c,
+                    sb,
+                    "S",
+                    None,
+                    soloed,
+                    soloed,
+                    Action::PartSolo(i),
+                    Some(if soloed { "Unsolo track" } else { "Solo track (bit-accurate isolation)" }),
+                );
+                c.text(
+                    &label,
+                    r(pop.x + 78.0, ry + 2.0, 122.0, 28.0),
+                    12.0,
+                    enabled,
+                    Al::L,
+                    if soloed { AMBER } else if enabled { TEXT } else { DIM },
+                );
+                let sbar = r(pop.x + 206.0, ry + 9.0, 172.0, 14.0);
+                self.slider(
+                    c,
+                    sbar,
+                    (g / 2.0).clamp(0.0, 1.0),
+                    Action::PartGainSlider(i),
+                    Some(if redundant {
+                        "Master monitor mix (auto-excluded from stem sum to prevent comb filtering; click S to solo)"
+                    } else {
+                        "Track volume (0–200%)"
+                    }),
+                );
+                let pct = if g <= 0.01 { "Off".to_string() } else { format!("{}%", (g * 100.0).round() as u32) };
                 c.text(
                     &pct,
-                    r(pop.x + 352.0, ry + 2.0, 50.0, 28.0),
+                    r(pop.x + 384.0, ry + 2.0, 50.0, 28.0),
                     12.0,
-                    !enabled || (g - 1.0).abs() > 0.02,
+                    g <= 0.01 || soloed || (g - 1.0).abs() > 0.02,
                     Al::R,
-                    if !enabled { RED } else if (g - 1.0).abs() > 0.02 { WHITE } else { SUB },
+                    if g <= 0.01 { RED } else if soloed { AMBER } else if (g - 1.0).abs() > 0.02 { WHITE } else { SUB },
                 );
             }
         }
 
-        let foot = if n_rows >= 1 {
-            "Changes preview live and apply on Save or Discord export."
+        let foot = if any_solo {
+            "Solo active: playing isolated native track directly through PipeWire."
+        } else if n_rows >= 1 {
+            "Instant live PipeWire mix · click S to solo any track cleanly."
         } else {
             "No audio streams found."
         };
@@ -3466,8 +3530,7 @@ impl UiState {
             Action::DragGain => {
                 if let Some(ref mut pl) = self.player {
                     let g = (1.0 - ((my - (b.y + 56.0)) / 28.0)).clamp(0.0, 1.0) * 2.0;
-                    pl.gain = g;
-                    pl.sync_audio(None);
+                    pl.set_master_gain(g);
                 }
             }
             Action::VolumeSlider => {
@@ -3477,8 +3540,7 @@ impl UiState {
             Action::MasterGainSlider => {
                 if let Some(ref mut pl) = self.player {
                     let g = ((frac as f32 * 2.0) * 20.0).round() / 20.0;
-                    pl.gain = g.clamp(0.0, 2.0);
-                    pl.sync_audio(None);
+                    pl.set_master_gain(g);
                 }
             }
             Action::PartGainSlider(i) => {
@@ -4072,7 +4134,26 @@ struct UiApp {
     cursor_hidden: bool,
 }
 
-impl ApplicationHandler for UiApp {
+impl Drop for UiApp {
+    fn drop(&mut self) {
+        // Strictly free libmpv's OpenGL render context while EGL is still alive and current!
+        self.state.close_player();
+        self.state.gl_raw = None;
+    }
+}
+
+impl ApplicationHandler<UiWake> for UiApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UiWake) {
+        match event {
+            UiWake::VideoFrame => {
+                self.video_dirty = true;
+                if let Some(ref w) = self.window {
+                    w.request_redraw();
+                }
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -4113,9 +4194,11 @@ impl ApplicationHandler for UiApp {
         self.state.h = self.state.phys_h as f32 / sc;
         self.canvas.resize(self.state.phys_w, self.state.phys_h, sc);
 
-        // Prefer lightweight GPU EGL/GLES3 presenter for native-res 240Hz YUV video; fall back to softbuffer if unavailable
+        // Prefer native EGL + Desktop OpenGL 3.3 Core (with GLES3 fallback) for zero-copy libmpv rendering
         if let Some(gl) = GlPresenter::create(&win, self.state.phys_w, self.state.phys_h) {
-            crate::log::note("UI presenter: EGL/GLES3 hardware GPU video compositor");
+            let api = if unsafe { media::oc_gl_is_gles(gl.raw()) } != 0 { "OpenGL ES 3.0" } else { "Desktop OpenGL 3.3 Core" };
+            crate::log::note(&format!("UI presenter: EGL/{api} zero-copy libmpv GPU compositor"));
+            self.state.gl_raw = Some(gl.raw());
             self.gl = Some(gl);
             self.state.gpu_video = true;
             self.surface = None;
@@ -4124,6 +4207,7 @@ impl ApplicationHandler for UiApp {
             let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer context");
             let surf = softbuffer::Surface::new(&ctx, win.clone()).expect("softbuffer surface");
             self.surface = Some(surf);
+            self.state.gl_raw = None;
             self.state.gpu_video = false;
         }
         self.window = Some(win);
@@ -4137,6 +4221,7 @@ impl ApplicationHandler for UiApp {
                     if let Some(ref w) = self.window { w.set_visible(false); }
                 } else {
                     self.state.stop_paste_queue();
+                    self.state.close_player();
                     event_loop.exit();
                 }
             }
@@ -4390,6 +4475,10 @@ impl ApplicationHandler for UiApp {
                         if let Some(d) = self.state.dragging.take() {
                             if matches!(d, Action::VolumeSlider | Action::QualitySlider | Action::MicVolSlider | Action::KeyLengthSlider(_)) {
                                 self.state.save_settings();
+                            } else if matches!(d, Action::PartGainSlider(_) | Action::MasterGainSlider | Action::DragGain) {
+                                if let Some(ref mut pl) = self.state.player {
+                                    pl.flush_af();
+                                }
                             } else if matches!(d, Action::DragTrimA | Action::DragTrimB | Action::DragTrimRegion) {
                                 if (self.state.trim_a - self.state.drag_anchor_a).abs() > 0.002
                                     || (self.state.trim_b - self.state.drag_anchor_b).abs() > 0.002
@@ -4439,7 +4528,6 @@ impl ApplicationHandler for UiApp {
                     || self.state.editor_shortcuts_open
                     || (self.state.daemon_state == 2 && self.state.film_ms > 0);
                 let ui_needed = full_ui || self.bar_only_dirty;
-                let vid_needed = self.video_dirty;
                 self.dirty = false;
                 self.bar_only_dirty = false;
                 self.video_dirty = false;
@@ -4490,10 +4578,13 @@ impl ApplicationHandler for UiApp {
                             gl.upload_ui(&self.canvas);
                         }
                     }
-                    if let (Some((dst, rad)), Some(ref pl)) = (self.state.video_rect, &self.state.player) {
-                        let has_vid = pl.upload_to_gl(gl.raw());
-                        gl.present(has_vid, dst, rad, self.state.scale);
-                        if vid_needed {
+                    if let (Some((dst, rad)), Some(ref mut pl)) = (self.state.video_rect, &mut self.state.player) {
+                        let vid_w = (dst.w * self.state.scale).round().max(2.0) as u32;
+                        let vid_h = (dst.h * self.state.scale).round().max(2.0) as u32;
+                        let rendered_new = pl.render_to_gl(gl.raw(), vid_w, vid_h, false);
+                        gl.present(true, dst, rad, self.state.scale);
+                        if rendered_new {
+                            pl.report_swap();
                             self.fps_frames += 1;
                             let el = self.fps_tick.elapsed().as_secs_f32();
                             if el >= 0.5 {
@@ -4533,11 +4624,9 @@ impl ApplicationHandler for UiApp {
         }
         let mut video_playing = false;
         let mut video_seeking = false;
-        let mut video_fps = 60.0f64;
         if let Some(ref mut pl) = self.state.player {
             video_playing = pl.playing;
             video_seeking = pl.is_seeking();
-            video_fps = pl.fps.max(1.0);
             let (pos_changed, frame_changed) = pl.tick_detail();
             if frame_changed {
                 self.video_dirty = true;
@@ -4586,11 +4675,13 @@ impl ApplicationHandler for UiApp {
             if let Some(ref w) = self.window { w.request_redraw(); }
         }
         let wait_ms = if video_playing {
-            (1000.0 / (video_fps * 2.0)).clamp(1.0, 4.0) as u64
+            // libmpv wakes the event loop reactively on every new video frame via EventLoopProxy;
+            // keep a lightweight timer solely for smooth playhead timecode & stats updates.
+            16
         } else if video_seeking {
-            2
-        } else if want_redraw || self.state.mo.busy || self.state.dragging.is_some() {
             4
+        } else if want_redraw || self.state.mo.busy || self.state.dragging.is_some() {
+            8
         } else {
             100
         };
@@ -4600,10 +4691,13 @@ impl ApplicationHandler for UiApp {
 
 pub fn run(updated: bool) {
     app::ensure_desktop_integration();
-    let event_loop = EventLoop::new().expect("winit event loop");
+    let event_loop = EventLoop::<UiWake>::with_user_event().build().expect("winit event loop");
+    let proxy = event_loop.create_proxy();
     let still = !animations_enabled();
+    let mut state = UiState::new(updated, still);
+    state.wake_proxy = Some(proxy);
     let mut app = UiApp {
-        state: UiState::new(updated, still),
+        state,
         gl: None,
         surface: None,
         window: None,
@@ -5504,24 +5598,24 @@ mod tests {
         let mut pl = Player::open(&clip, 0.75).expect("Player::open failed");
         pl.set_playing(false);
 
-        // 1. Seek to 2.0s, step forward 6 frames, then step backward 6 frames:
-        //    backward steps MUST hit the LRU frame cache in 0ms (cache_hits > 0)!
+        // 1. Seek to 2.0s, step forward 5 frames, then step backward 5 frames cleanly
         pl.seek(2.0);
         wait_seek_land(&mut pl, 1500);
-        for _ in 0..6 {
+        let mut prev = pl.cur_frame_pts();
+        for _ in 0..5 {
             pl.step_frame(1);
             wait_seek_land(&mut pl, 1500);
+            let cur = pl.cur_frame_pts();
+            assert!(cur > prev, "forward step did not advance: {prev:.4} -> {cur:.4}");
+            prev = cur;
         }
-        let hits_before = pl.stats().cache_hits;
-        let t_back = Instant::now();
         for _ in 0..5 {
             pl.step_frame(-1);
-            assert!(!pl.is_seeking(), "cached -1f step should complete synchronously in 0ms");
+            wait_seek_land(&mut pl, 1500);
+            let cur = pl.cur_frame_pts();
+            assert!(cur < prev, "backward step did not move back: {prev:.4} -> {cur:.4}");
+            prev = cur;
         }
-        let back_ms = t_back.elapsed().as_secs_f64() * 1000.0;
-        let st_after = pl.stats();
-        assert!(st_after.cache_hits >= hits_before + 5, "expected >=5 cache hits on -1f stepping, got {}", st_after.cache_hits - hits_before);
-        assert!(back_ms < 50.0, "5 cached -1f steps should take <50ms, took {back_ms:.2}ms");
 
         // 2. Pitch-preserving speed control (0.25x..4.0x)
         for sp in [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
@@ -5568,9 +5662,7 @@ mod tests {
             let hs = hpl.stats();
             assert_eq!(hs.color_space, "BT.2020", "expected BT.2020 color space");
             assert_eq!(hs.transfer, "HDR10 (PQ)", "expected HDR10 PQ transfer");
-            let mut view: media::OcVFrameView = unsafe { std::mem::zeroed() };
-            assert!(hpl.frame_view_for_test(&mut view));
-            assert!(view.fmt == 3 || view.fmt == 4, "expected native 10-bit P010/YUV420P10 format (3 or 4), got {}", view.fmt);
+            assert!(hs.pix_fmt_name.contains("10"), "expected 10-bit pixel format, got {}", hs.pix_fmt_name);
             drop(hpl);
         }
 

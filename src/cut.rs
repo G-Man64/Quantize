@@ -1278,9 +1278,8 @@ mod tests {
         pl.step_frame(1);
         std::thread::sleep(std::time::Duration::from_millis(40));
         pl.tick();
-        let mut view: crate::media::OcVFrameView = unsafe { std::mem::zeroed() };
-        assert!(pl.frame_view_for_test(&mut view));
-        assert_eq!((view.w, view.h), (w, h), "expected full native resolution frame");
+        let st = pl.stats();
+        assert_eq!((st.w, st.h), (w, h), "expected full native resolution frame");
         drop(pl);
 
         let _ = std::fs::remove_dir_all(&dir);

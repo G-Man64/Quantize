@@ -16,6 +16,7 @@ mod log;
 mod media;
 mod motion;
 mod mp4;
+mod player;
 mod recorder;
 mod ring;
 mod screens;
