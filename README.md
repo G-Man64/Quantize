@@ -109,6 +109,10 @@ Build an AppImage:
 ./packaging/build-appimage.sh --slim   # Slim AppImage (uses your system FFmpeg)
 ```
 
+## Credits
+
+- The idea for the name "Quantize" came from [@ProjectBuddle](https://github.com/ProjectBuddle).
+
 ## License
 
 Quantize is free software under the [GNU General Public License, version 3 or later](LICENSE). You can use, change and share it, but if you distribute a changed version, you must share its source under the same licence. Versions up to 0.4.5 were released under MIT.
